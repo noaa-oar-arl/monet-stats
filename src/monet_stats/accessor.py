@@ -2104,31 +2104,6 @@ class MonetDataArrayAccessor:
         """Calculate exact forecast-minus-observation quantile differences."""
         return distribution_metrics.quantile_bias(obs, self._obj, q=q, dim=dim)
 
-    def paired_block_bootstrap(
-        self,
-        obs: xr.DataArray,
-        control: xr.DataArray,
-        *,
-        metric="RMSE",
-        n_boot=1000,
-        block_size=1,
-        dim="time",
-        confidence_level=0.95,
-        seed=None,
-    ) -> xr.Dataset:
-        """Estimate the interval for a paired forecast-minus-control score."""
-        return uncertainty.paired_block_bootstrap(
-            obs,
-            self._obj,
-            control,
-            metric=metric,
-            n_boot=n_boot,
-            block_size=block_size,
-            dim=dim,
-            confidence_level=confidence_level,
-            seed=seed,
-        )
-
     def crpss(
         self,
         obs: xr.DataArray,
@@ -2221,6 +2196,37 @@ class MonetDataArrayAccessor:
             defaults=VERIFY_METRICS,
         )
         return _update_history(xr.Dataset(results), "Verification metrics bundle (verify)")
+
+    def paired_block_bootstrap(
+        self,
+        obs: xr.DataArray,
+        control: xr.DataArray,
+        *,
+        metric="RMSE",
+        n_boot=1000,
+        block_size=1,
+        dim="time",
+        confidence_level=0.95,
+        seed=None,
+        direction="lower",
+        target=None,
+        min_pairs=2,
+    ) -> xr.Dataset:
+        """Estimate paired forecast-control uncertainty and direction metadata."""
+        return uncertainty.paired_block_bootstrap(
+            obs,
+            self._obj,
+            control,
+            metric=metric,
+            n_boot=n_boot,
+            block_size=block_size,
+            dim=dim,
+            confidence_level=confidence_level,
+            seed=seed,
+            direction=direction,
+            target=target,
+            min_pairs=min_pairs,
+        )
 
 
 @xr.register_dataset_accessor("monet_stats")
