@@ -142,7 +142,11 @@ from .track_metrics import (
     track_error,
     translation_speed,
 )
-from .uncertainty import block_bootstrap, paired_block_bootstrap
+from .uncertainty import (
+    block_bootstrap,
+    paired_block_bootstrap,
+    stack_for_block_bootstrap,
+)
 from .utils_stats import (
     _update_history,
     angular_difference,
@@ -279,6 +283,7 @@ __all__ = [
     # uncertainty
     "block_bootstrap",
     "paired_block_bootstrap",
+    "stack_for_block_bootstrap",
     "anomaly_correlation",
     "mse_skill_score",
     "quantile_bias",

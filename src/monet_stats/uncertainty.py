@@ -10,6 +10,65 @@ import xarray as xr
 from .utils_stats import _update_history, ensure_single_chunk
 
 
+def stack_for_block_bootstrap(
+    data: xr.DataArray,
+    keep: tuple[str, ...] = (),
+    *,
+    sample_dim: str = "sample",
+    time_dim: str = "time",
+) -> xr.DataArray:
+    """Flatten sample dimensions into one **time-major** sample axis.
+
+    A block bootstrap resamples *consecutive* observations, which is only
+    meaningful if the flattened order keeps neighbourhoods together in time.
+    Verification arrays are commonly multi-dimensional (``time`` x station x
+    level); flattening in the array's native order can interleave times, so the
+    temporal ordering is established explicitly here: ``time`` is the outermost
+    dimension and the remaining dimensions follow in a stable, name-sorted
+    order so two fields stacked from the same grid align element for element.
+
+    Dimensions listed in ``keep`` are left in place (for example a model axis
+    the caller intends to iterate over).
+
+    Parameters
+    ----------
+    data
+        Array to flatten.
+    keep
+        Dimensions to preserve. Typically a dimension being iterated by the
+        caller rather than a sample axis.
+    sample_dim
+        Name of the resulting flattened dimension.
+    time_dim
+        Name of the temporal dimension, placed outermost.
+
+    Returns
+    -------
+    xarray.DataArray
+        Array with the non-``keep`` dimensions replaced by ``sample_dim``. A
+        purely 1-D temporal array therefore also becomes ``sample_dim``, which is
+        the axis :func:`paired_block_bootstrap` resamples. An array reduced to
+        ``keep`` alone is returned unchanged (nothing left to stack).
+
+    Examples
+    --------
+    >>> stacked = stack_for_block_bootstrap(paired.temperature_model)
+    >>> paired_block_bootstrap(obs, stacked.sel(model="a"), stacked.sel(model="b"))
+
+    Notes
+    -----
+    Fields that share sample dimensions but differ in dimension *order* are
+    brought to the same order, so ``xr.align`` cannot silently mispair them.
+    """
+    others = [dim for dim in data.dims if dim not in keep]
+    if not others:
+        return data
+    ordered = sorted(others, key=lambda dim: (str(dim).lower() != str(time_dim).lower(), str(dim)))
+    if ordered != others:
+        data = data.transpose(*ordered, *[dim for dim in data.dims if dim in keep])
+    return data.stack({sample_dim: ordered})
+
+
 def block_bootstrap(
     obs: Union[xr.DataArray, np.ndarray],
     mod: Union[xr.DataArray, np.ndarray],
