@@ -119,9 +119,9 @@ def test_distribution_metrics_chunk_parallel(data, fn, bin_range):
         kwargs["bin_range"] = bin_range
     res = fn(obs, mod, dim="time", **kwargs)
     assert hasattr(res.data, "chunks"), fn.__name__
-    expected = np.stack(
-        [fn(obs_np[:, i, j], mod_np[:, i, j], **kwargs) for i in range(12) for j in range(10)]
-    ).reshape(12, 10)
+    expected = np.stack([fn(obs_np[:, i, j], mod_np[:, i, j], **kwargs) for i in range(12) for j in range(10)]).reshape(
+        12, 10
+    )
     np.testing.assert_allclose(res.compute().values, expected, rtol=1e-8, atol=1e-10)
 
 
@@ -468,9 +468,7 @@ def test_calculate_grid_area_curvilinear_lazy():
     rng = np.random.default_rng(6)
     lat_np = 45 + rng.normal(0, 0.1, (12, 14))
     lon_np = 7 + rng.normal(0, 0.1, (12, 14))
-    ds = xr.Dataset(
-        {"lat": (("y", "x"), lat_np), "lon": (("y", "x"), lon_np), "v": (("y", "x"), rng.random((12, 14)))}
-    )
+    ds = xr.Dataset({"lat": (("y", "x"), lat_np), "lon": (("y", "x"), lon_np), "v": (("y", "x"), rng.random((12, 14)))})
     lazy = ds.chunk({"y": 5})
     area_lazy = calculate_grid_area(lazy, lat_dim="lat", lon_dim="lon")
     assert hasattr(area_lazy.data, "chunks")

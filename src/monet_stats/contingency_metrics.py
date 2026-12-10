@@ -767,6 +767,8 @@ def _threshold_block_scores(obs, mod, thresholds, kind: str, block_size: int = 6
     if isinstance(parts[0], xr.DataArray):
         return xr.concat(parts, dim="threshold")
     return np.concatenate([np.atleast_1d(part) for part in parts], axis=0)
+
+
 def HSS_max_threshold(
     obs: Union[np.ndarray, xr.DataArray],
     mod: Union[np.ndarray, xr.DataArray],
