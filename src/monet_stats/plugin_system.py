@@ -11,7 +11,7 @@ import numpy as np
 import xarray as xr
 
 from .interfaces import PluginInterface
-from .utils_stats import _update_history
+from .utils_stats import _align_mixed_pair, _update_history
 
 
 class PluginManager:
@@ -215,6 +215,7 @@ class CustomMetric(PluginInterface):
         Union[float, np.ndarray, xr.DataArray]
             The computed metric.
         """
+        obs, mod = _align_mixed_pair(obs, mod)
         if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
             # Alignment is already handled by stats() usually, but kept for direct calls
             from .data_processing import align_arrays

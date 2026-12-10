@@ -7,7 +7,7 @@ from typing import Iterable, Optional, Union
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _resolve_axis_to_dim, _update_history, ensure_single_chunk
+from .utils_stats import _align_mixed_pair, _resolve_axis_to_dim, _update_history, ensure_single_chunk
 
 __all__ = ["DynamicTimeWarping", "CrossWaveletTransform", "PhaseError"]
 
@@ -43,6 +43,7 @@ def DynamicTimeWarping(
     xarray.DataArray, numpy.ndarray, or float
         The DTW distance.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _dtw_numpy(o: np.ndarray, m: np.ndarray) -> float:
         o_valid = o[~np.isnan(o)]
@@ -139,6 +140,7 @@ def CrossWaveletTransform(
     xarray.DataArray or numpy.ndarray
         The Cross-Wavelet Transform (complex array).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if widths is None:
         widths = np.arange(1, 31)
 
@@ -220,6 +222,7 @@ def PhaseError(
     xarray.DataArray, numpy.ndarray, or float
         The timing offset (Mod_peak_index - Obs_peak_index).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _phase_error_numpy(o: np.ndarray, m: np.ndarray) -> float:
         if np.all(np.isnan(o)) or np.all(np.isnan(m)):

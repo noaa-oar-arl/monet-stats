@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from .utils_stats import _update_history
+from .utils_stats import _align_mixed_pair, _update_history
 
 
 def to_numpy(
@@ -77,6 +77,7 @@ def align_arrays(
     >>> obs_a.x.values
     array([1])
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         return xr.align(obs, mod, join="inner")
 
@@ -131,6 +132,7 @@ def handle_missing_values(
     >>> o
     masked_array(data=[1.0, --, --], mask=[False,  True,  True], fill_value=1e+20)
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     obs, mod = align_arrays(obs, mod)
 
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
@@ -196,7 +198,7 @@ def normalize_data(
     >>> # Normalize along the 'lat' dimension (per-longitude)
     >>> obs_norm, mod_norm = normalize_data(obs, mod, method='zscore', dim='lat')
     """
-    from .utils_stats import _resolve_axis_to_dim, ensure_single_chunk
+    from .utils_stats import _resolve_axis_to_dim, lazy_quantile
 
     obs, mod = align_arrays(obs, mod)
 
@@ -232,17 +234,17 @@ def normalize_data(
         mod_norm = (mod - mod_min) / (mod_max - mod_min)
     elif method == "robust":
         if isinstance(obs, xr.DataArray):
-            # Ensure reduction dimensions are single-chunked for Dask
-            # If reduction_dim is None, it means global reduction over all dims
-            rechunk_dims = reduction_dim if reduction_dim is not None else list(obs.dims)
-            obs_c = ensure_single_chunk(obs, rechunk_dims)
-            mod_c = ensure_single_chunk(mod, rechunk_dims)
+            # lazy_quantile keeps the input chunking on modern backends;
+            # reduction_dim=None means a global reduction over all dims.
+            obs_median = lazy_quantile(obs, 0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
+            obs_mad = lazy_quantile(abs(obs - obs_median), 0.5, dim=reduction_dim).drop_vars(
+                "quantile", errors="ignore"
+            )
 
-            obs_median = obs_c.quantile(0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
-            obs_mad = abs(obs_c - obs_median).quantile(0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
-
-            mod_median = mod_c.quantile(0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
-            mod_mad = abs(mod_c - mod_median).quantile(0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
+            mod_median = lazy_quantile(mod, 0.5, dim=reduction_dim).drop_vars("quantile", errors="ignore")
+            mod_mad = lazy_quantile(abs(mod - mod_median), 0.5, dim=reduction_dim).drop_vars(
+                "quantile", errors="ignore"
+            )
         else:
             # Use nanmedian for NumPy to handle NaNs if strategy was pairwise
             obs_median = np.nanmedian(obs, axis=reduction_dim, keepdims=True)
@@ -299,6 +301,7 @@ def detrend_data(
     >>> np.allclose(obs_d, 0)
     True
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     from .analysis import detrend
 
     obs, mod = align_arrays(obs, mod)

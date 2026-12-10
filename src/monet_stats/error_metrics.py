@@ -8,13 +8,15 @@ import numpy as np
 import xarray as xr
 
 from .utils_stats import (
+    _align_mixed_pair,
     _finite_pairs,
     _nanmask_inputs,
+    _numpy_axis,
     _prepare_weights,
     _resolve_axis_to_dim,
     _update_history,
     circlebias,
-    ensure_single_chunk,
+    lazy_quantile,
     matchmasks,
 )
 
@@ -113,6 +115,7 @@ def STDO(
     >>> STDO(obs, mod)
     0.1247219128924647
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         errors = obs - mod
@@ -161,6 +164,7 @@ def STDP(
     >>> STDP(obs, mod)
     0.1247219128924647
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         errors = mod - obs
@@ -206,6 +210,7 @@ def MNB(
     >>> MNB(obs, mod)
     10.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -249,6 +254,7 @@ def MNE(
     >>> MNE(obs, mod)
     10.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -291,14 +297,14 @@ def MdnNB(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Median normalized bias (percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = (mod - obs) / obs
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore") * 100.0
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore") * 100.0
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MdnNB")
     else:
@@ -335,14 +341,14 @@ def MdnNE(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Median normalized gross error (percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = abs(mod - obs) / obs
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore") * 100.0
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore") * 100.0
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MdnNE")
     else:
@@ -388,14 +394,14 @@ def NMdnGE(
     >>> NMdnGE(obs, mod)
     0.45454545454545453
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = abs(mod - obs)
-        diff = ensure_single_chunk(diff, dim)
-        result = (diff.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore") / obs.mean(dim=dim)) * 100.0
+        result = (lazy_quantile(diff, 0.5, dim=dim).drop_vars("quantile", errors="ignore") / obs.mean(dim=dim)) * 100.0
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "NMdnGE")
     else:
@@ -436,7 +442,9 @@ def NO(
         dim = _resolve_axis_to_dim(obs, axis)
         return obs.count(dim=dim)
     else:
-        result = (~np.ma.getmaskarray(obs)).sum(axis=axis)
+        # Resolve string axes via the (unused) mod DataArray's dims when available.
+        np_axis = _numpy_axis(mod, axis)
+        result = (~np.ma.getmaskarray(obs)).sum(axis=np_axis)
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -468,6 +476,7 @@ def NOP(
     int, numpy.ndarray, or xarray.DataArray
         Number of valid pairs.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -512,7 +521,8 @@ def NP(
         dim = _resolve_axis_to_dim(mod, axis)
         return mod.count(dim=dim)
     else:
-        result = (~np.ma.getmaskarray(mod)).sum(axis=axis)
+        np_axis = _numpy_axis(obs, axis)
+        result = (~np.ma.getmaskarray(mod)).sum(axis=np_axis)
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -553,6 +563,7 @@ def MO(
     >>> MO(obs, mod)
     0.1
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -599,7 +610,7 @@ def MP(
         result = mod.mean(dim=dim, keep_attrs=True)
         return _update_history(result, "MP")
     else:
-        result = np.ma.mean(np.ma.masked_invalid(mod), axis=axis)
+        result = np.ma.mean(np.ma.masked_invalid(mod), axis=_numpy_axis(obs, axis))
         if hasattr(result, "item") and np.ndim(result) == 0:
             return np.nan if np.ma.is_masked(result) else result.item()
         return result
@@ -643,14 +654,14 @@ def MdnO(
     >>> MdnO(obs, mod)
     0.1
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = mod - obs
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MdnO")
     else:
@@ -684,14 +695,14 @@ def MdnP(
         Median error (model - observation) in model units.
         Returns 0.0 for perfect agreement.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = mod - obs
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MdnP")
     else:
@@ -723,6 +734,7 @@ def RM(
         Root of mean squared error (observation units).
         Returns 0.0 for perfect agreement.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -759,14 +771,14 @@ def RMdn(
         Root of median squared error (observation units).
         Returns 0.0 for perfect agreement.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff_sq = (obs - mod) ** 2
-        diff_sq = ensure_single_chunk(diff_sq, dim)
-        result = np.sqrt(diff_sq.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore"))
+        result = np.sqrt(lazy_quantile(diff_sq, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore"))
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "RMdn")
     else:
@@ -820,6 +832,7 @@ def MB(
     <xarray.DataArray ()>
     array(0.17071068)
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -863,14 +876,14 @@ def MdnB(
         Median bias value(s) = median(model - observation).
         Positive values indicate model overestimation.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = mod - obs
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MdnB")
     else:
@@ -901,6 +914,7 @@ def WDMB(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Mean wind direction bias (degrees).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -938,14 +952,14 @@ def WDMdnB(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Median wind direction bias (degrees).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = circlebias(mod - obs)
-        diff = ensure_single_chunk(diff, dim)
-        result = diff.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
+        result = lazy_quantile(diff, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "WDMdnB")
     else:
@@ -989,6 +1003,7 @@ def MSE(
     >>> MSE(obs, mod)
     0.6666666666666666
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1053,6 +1068,7 @@ def MAE(
     >>> MAE(obs, mod)
     0.6666666666666666
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1114,14 +1130,14 @@ def MedAE(
     >>> MedAE(obs, mod)
     1.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff_abs = abs(mod - obs)
-        diff_abs = ensure_single_chunk(diff_abs, dim)
-        result = diff_abs.quantile(q=0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
+        result = lazy_quantile(diff_abs, 0.5, dim=dim, keep_attrs=True).drop_vars("quantile", errors="ignore")
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MedAE")
     else:
@@ -1166,6 +1182,7 @@ def CRMSE(
     >>> CRMSE(obs, mod)
     0.4714045207910317
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1221,6 +1238,7 @@ def MAPE(
     >>> MAPE(obs, mod)
     50.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1274,6 +1292,7 @@ def sMAPE(
     >>> sMAPE(obs, mod)
     28.57142857142857
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1329,6 +1348,7 @@ def NRMSE(
     >>> NRMSE(obs, mod)
     0.4714045207910317
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1388,6 +1408,7 @@ def MASE(
     >>> MASE(obs, mod)
     0.1
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1459,6 +1480,7 @@ def MASEm(
     >>> MASEm(obs, mod)
     0.1
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         # MASE implementation for xarray already handles NaNs with skipna=True
         return MASE(obs, mod, axis=axis)
@@ -1514,6 +1536,7 @@ def RMSPE(
     >>> RMSPE(obs, mod)
     50.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1570,6 +1593,7 @@ def NSC(
     >>> NSC(obs, mod)
     -0.33333333333333326
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1638,6 +1662,7 @@ def NSE_alpha(
     >>> NSE_alpha(obs, mod)
     0.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1692,6 +1717,7 @@ def NSE_beta(
     >>> NSE_beta(obs, mod)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1753,6 +1779,7 @@ def RMSE(
     >>> RMSE(obs, mod)
     0.816496580927726
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1819,6 +1846,7 @@ def IOA(
     >>> IOA(obs, mod)
     0.8
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1886,6 +1914,7 @@ def MAPE_mod(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Mean absolute percentage error (in percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     # Small epsilon to avoid division by zero
     epsilon = 1e-8
 
@@ -1932,6 +1961,7 @@ def MASE_mod(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Mean absolute scaled error (unitless).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1990,6 +2020,7 @@ def RMSE_norm(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Normalized root mean square error (unitless).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2040,6 +2071,7 @@ def MAE_norm(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Normalized mean absolute error (unitless).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2090,6 +2122,7 @@ def bias_fraction(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Bias fraction (unitless, 0-1).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2151,6 +2184,7 @@ def NMSE(
     >>> NMSE(obs, mod)
     0.25
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2215,6 +2249,7 @@ def LOG_ERROR(
     >>> LOG_ERROR(obs, mod)
     0.34657359027997264
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     # Add small epsilon to avoid log(0) and handle negative values
     epsilon = 1e-10
 
@@ -2287,6 +2322,7 @@ def COE(
     >>> np.allclose(COE(obs, mod), np.sqrt(2))
     True
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _get_centroid(da: xr.DataArray, dims: Iterable[str]) -> List[xr.DataArray]:
         """Helper to calculate centroid of a DataArray."""
@@ -2403,6 +2439,7 @@ def VOLUMETRIC_ERROR(
     >>> VOLUMETRIC_ERROR(obs, mod)
     0.2
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2458,6 +2495,7 @@ def CORR_INDEX(
     >>> CORR_INDEX(obs, mod)
     1.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2527,6 +2565,7 @@ def FAC2(
     >>> FAC2(obs, mod)
     0.6666666666666666
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -2590,6 +2629,7 @@ def RMSLE(
     >>> RMSLE(obs, mod)
     0.2520847936171813
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     # Ensure positive values
     epsilon = 1e-10
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):

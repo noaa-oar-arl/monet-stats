@@ -8,7 +8,214 @@ import numpy as np
 import xarray as xr
 from scipy.stats import energy_distance, entropy, wasserstein_distance
 
-from .utils_stats import _resolve_axis_to_dim, _update_history, ensure_single_chunk
+from .utils_stats import _align_mixed_pair, _is_dask_backed, _resolve_axis_to_dim, _update_history, ensure_single_chunk
+
+
+def _block_rows(blk: np.ndarray, perm: list, n_noncore: int):
+    """Transpose a block to (noncore..., core...) and flatten to slice rows."""
+    t = np.transpose(blk, perm)
+    nb_shape = t.shape[:n_noncore]
+    core_size = int(np.prod(t.shape[n_noncore:], dtype=int)) if t.size else 0
+    return t.reshape(-1, core_size), nb_shape
+
+
+def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
+    """
+    Per-chunk histogram counts summed over ``core_dims`` (Dask-backed xarray only).
+
+    Each Dask block contributes a partial histogram; partial histograms are
+    summed lazily over the core dimensions, so tasks stay bounded by the
+    input chunk size instead of gathering the full reduction slice into one
+    chunk. When ``bin_range`` is None, bin edges are the per-slice combined
+    (obs, mod) min/max — computed lazily as small non-core reductions and
+    passed into the block function — preserving the legacy per-slice
+    semantics of the single-chunk ``apply_ufunc`` path.
+
+    Returns
+    -------
+    tuple
+        ``(counts_obs, counts_mod, width)`` for ``joint=False`` where counts
+        have dims ``noncore + ["bin"]`` and ``width`` is a per-slice array or
+        scalar bin width; ``(joint_counts,)`` for ``joint=True`` with dims
+        ``noncore + ["bin_obs", "bin_mod"]``.
+    """
+    # Align mod axis order with obs so block permutations match.
+    if set(mod.dims) == set(obs.dims) and mod.dims != obs.dims:
+        mod = mod.transpose(*obs.dims)
+
+    noncore = [d for d in obs.dims if d not in core_dims]
+    n_noncore = len(noncore)
+    core_axes = [obs.dims.index(d) for d in core_dims]
+    perm = [obs.dims.index(d) for d in noncore] + core_axes
+    noncore_chunks = tuple(tuple(obs.chunksizes[d]) for d in noncore)
+    coords = {d: obs.coords[d] for d in noncore if d in obs.coords}
+
+    if bin_range is None:
+        o_min, m_min = obs.min(core_dims), mod.min(core_dims)
+        o_max, m_max = obs.max(core_dims), mod.max(core_dims)
+        mn = xr.where(o_min < m_min, o_min, m_min)
+        mx = xr.where(o_max > m_max, o_max, m_max)
+        fixed_edges = None
+        width = (mx - mn) / bins
+    else:
+        mn = mx = None
+        width = None  # computed per-branch below
+        if joint:
+            r = [bin_range, bin_range] if isinstance(bin_range, tuple) else list(bin_range)
+            fixed_edges = (
+                np.linspace(r[0][0], r[0][1], bins + 1),
+                np.linspace(r[1][0], r[1][1], bins + 1),
+            )
+        else:
+            fixed_edges = np.linspace(bin_range[0], bin_range[1], bins + 1)
+            width = float((bin_range[1] - bin_range[0]) / bins)
+
+    # Edge arrays derived from both inputs carry union chunks; rechunk them
+    # to each input's own non-core chunking so blockwise alignment succeeds
+    # when obs/mod chunk the non-core dimensions differently.
+    mod_noncore_chunks = tuple(tuple(mod.chunksizes[d]) for d in noncore)
+    if fixed_edges is None:
+
+        def _edges_for(da):
+            if not noncore:
+                return (mn.data, mx.data)
+            spec = {d: int(da.chunksizes[d][0]) for d in noncore}
+            return (mn.chunk(spec).data, mx.chunk(spec).data)
+
+        edge_args_obs = _edges_for(obs)
+        edge_args_mod = _edges_for(mod)
+    else:
+        edge_args_obs = edge_args_mod = ()
+
+    def _wrap(counts_da, new_dims):
+        cd = dict(coords)
+        for name in new_dims:
+            cd[name] = np.arange(bins)
+        return xr.DataArray(counts_da, dims=[*noncore, *new_dims], coords=cd)
+
+    drop_axes = core_axes
+    if not joint:
+        if fixed_edges is None:
+
+            def _hist(blk, mn_blk, mx_blk):
+                rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
+                mnf = np.asarray(mn_blk).reshape(-1)
+                mxf = np.asarray(mx_blk).reshape(-1)
+                out = np.zeros((rows.shape[0], bins))
+                for i, row in enumerate(rows):
+                    v = row[~np.isnan(row)]
+                    if v.size:
+                        out[i] = np.histogram(v, bins=bins, range=(float(mnf[i]), float(mxf[i])))[0]
+                return out.reshape(*nb, bins)
+
+            extra = {"new_axis": [n_noncore]}
+            counts_o = obs.data.map_blocks(
+                _hist, *edge_args_obs, dtype=float, drop_axis=drop_axes, chunks=noncore_chunks + ((bins,),), **extra
+            )
+            counts_m = mod.data.map_blocks(
+                _hist,
+                *edge_args_mod,
+                dtype=float,
+                drop_axis=drop_axes,
+                chunks=mod_noncore_chunks + ((bins,),),
+                **extra,
+            )
+        else:
+
+            def _hist_e(blk):
+                rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
+                out = np.zeros((rows.shape[0], bins))
+                for i, row in enumerate(rows):
+                    v = row[~np.isnan(row)]
+                    if v.size:
+                        out[i] = np.histogram(v, bins=fixed_edges)[0]
+                return out.reshape(*nb, bins)
+
+            counts_o = obs.data.map_blocks(
+                _hist_e, dtype=float, new_axis=[n_noncore], drop_axis=drop_axes, chunks=noncore_chunks + ((bins,),)
+            )
+            counts_m = mod.data.map_blocks(
+                _hist_e,
+                dtype=float,
+                new_axis=[n_noncore],
+                drop_axis=drop_axes,
+                chunks=mod_noncore_chunks + ((bins,),),
+            )
+        return _wrap(counts_o, ["bin"]), _wrap(counts_m, ["bin"]), width
+
+    # Joint (2D) histograms for mutual information. Both inputs must share
+    # block structure along every axis for blockwise alignment.
+    joint_mod = mod.data.rechunk(tuple(obs.chunksizes[d] for d in obs.dims))
+    if fixed_edges is None:
+
+        def _hist2(o_blk, m_blk, mn_blk, mx_blk):
+            orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
+            mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
+            mnf = np.asarray(mn_blk).reshape(-1)
+            mxf = np.asarray(mx_blk).reshape(-1)
+            out = np.zeros((orows.shape[0], bins, bins))
+            for i in range(orows.shape[0]):
+                valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
+                if valid.any():
+                    out[i] = np.histogram2d(
+                        orows[i][valid],
+                        mrows[i][valid],
+                        bins=bins,
+                        range=[[float(mnf[i]), float(mxf[i])], [float(mnf[i]), float(mxf[i])]],
+                    )[0]
+            return out.reshape(*nb, bins, bins)
+
+        joint_da = obs.data.map_blocks(
+            _hist2,
+            joint_mod,
+            *edge_args_obs,
+            dtype=float,
+            new_axis=[n_noncore, n_noncore + 1],
+            drop_axis=drop_axes,
+            chunks=noncore_chunks + ((bins,), (bins,)),
+        )
+    else:
+        edges_o, edges_m = fixed_edges  # type: ignore[misc]
+
+        def _hist2_e(o_blk, m_blk):
+            orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
+            mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
+            out = np.zeros((orows.shape[0], bins, bins))
+            for i in range(orows.shape[0]):
+                valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
+                if valid.any():
+                    out[i] = np.histogram2d(orows[i][valid], mrows[i][valid], bins=[edges_o, edges_m])[0]
+            return out.reshape(*nb, bins, bins)
+
+        joint_da = obs.data.map_blocks(
+            _hist2_e,
+            joint_mod,
+            dtype=float,
+            new_axis=[n_noncore, n_noncore + 1],
+            drop_axis=drop_axes,
+            chunks=noncore_chunks + ((bins,), (bins,)),
+        )
+    return (_wrap(joint_da, ["bin_obs", "bin_mod"]),)
+
+
+def _density(counts, width, bins: int):
+    """Legacy-equivalent histogram density and per-slice valid totals."""
+    tot = counts.sum("bin")
+    if isinstance(width, xr.DataArray):
+        # Degenerate (constant) slices: numpy expands the range to width 1,
+        # i.e. a bin width of 1/bins; mirror that to match legacy semantics.
+        width_safe = xr.where(width > 0, width, 1.0 / bins)
+    else:
+        width_safe = width if width > 0 else 1.0 / bins
+    tot_safe = xr.where(tot > 0, tot, 1.0)
+    return counts / (tot_safe * width_safe), tot
+
+
+def _entropy_sum(p, q):
+    """scipy.stats.entropy(pk=p, qk=q) summed over the "bin" dimension."""
+    q_safe = xr.where(q > 0, q, 1.0)
+    p_safe = xr.where(p > 0, p, 1.0)
+    return xr.where(p > 0, p_safe * np.log(p_safe / q_safe), 0.0).sum("bin")
 
 
 def WassersteinDistance(
@@ -43,6 +250,13 @@ def WassersteinDistance(
     xarray.DataArray, numpy.ndarray, or float
         The Wasserstein distance.
 
+    Notes
+    -----
+    Scaling: Wasserstein distance needs the full sample per slice, so the
+    reduction dimension is computed as a single chunk per slice (with a
+    warning if that task would exceed ~256 MiB). Other dimensions remain
+    parallel.
+
     Examples
     --------
     >>> import numpy as np
@@ -51,6 +265,7 @@ def WassersteinDistance(
     >>> WassersteinDistance(obs, mod)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _wasserstein_numpy(o: np.ndarray, m: np.ndarray) -> float:
         # Filter NaNs for valid comparison
@@ -147,7 +362,12 @@ def KLDivergence(
     Notes
     -----
     A small constant (epsilon) is added to the PDFs to avoid division by zero or log(0).
+
+    Scaling: when both inputs are Dask-backed, per-chunk histograms are
+    summed over the reduction dimension, so tasks stay bounded by the input
+    chunk size; otherwise the metric falls back to one chunk per slice.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _kl_numpy(o: np.ndarray, m: np.ndarray, bins: int, r_val: Optional[tuple]) -> float:
         o_flat = o.flatten()
@@ -183,6 +403,18 @@ def KLDivergence(
             core_dims = [reduction_dim]
         else:
             core_dims = list(reduction_dim)
+
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            counts_o, counts_m, width = _chunked_histograms(obs, mod, core_dims, bins, bin_range)
+            dens_o, tot_o = _density(counts_o, width, bins)
+            dens_m, tot_m = _density(counts_m, width, bins)
+            p_o = dens_o + 1e-10
+            p_o = p_o / p_o.sum("bin")
+            p_m = dens_m + 1e-10
+            p_m = p_m / p_m.sum("bin")
+            kl = (p_o * np.log(p_o / p_m)).sum("bin")
+            res = xr.where((tot_o > 0) & (tot_m > 0), kl, np.nan)
+            return _update_history(res, "KL Divergence")
 
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)
@@ -260,7 +492,14 @@ def JensenShannonDivergence(
     -------
     xarray.DataArray, numpy.ndarray, or float
         The JS divergence.
+
+    Notes
+    -----
+    Scaling: when both inputs are Dask-backed, per-chunk histograms are
+    summed over the reduction dimension, so tasks stay bounded by the input
+    chunk size; otherwise the metric falls back to one chunk per slice.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _js_numpy(o: np.ndarray, m: np.ndarray, bins: int, r_val: Optional[tuple]) -> float:
         o_flat = o.flatten()
@@ -296,6 +535,17 @@ def JensenShannonDivergence(
             core_dims = [reduction_dim]
         else:
             core_dims = list(reduction_dim)
+
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            counts_o, counts_m, width = _chunked_histograms(obs, mod, core_dims, bins, bin_range)
+            dens_o, tot_o = _density(counts_o, width, bins)
+            dens_m, tot_m = _density(counts_m, width, bins)
+            p_o = dens_o / (dens_o.sum("bin") + 1e-10)
+            p_m = dens_m / (dens_m.sum("bin") + 1e-10)
+            m_pdf = 0.5 * (p_o + p_m)
+            jsd = 0.5 * _entropy_sum(p_o, m_pdf) + 0.5 * _entropy_sum(p_m, m_pdf)
+            res = xr.where((tot_o > 0) & (tot_m > 0), jsd, np.nan)
+            return _update_history(res, "Jensen-Shannon Divergence")
 
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)
@@ -364,7 +614,14 @@ def EnergyDistance(
     -------
     xarray.DataArray, numpy.ndarray, or float
         The Energy distance.
+
+    Notes
+    -----
+    Scaling: needs the full sample per slice, so the reduction dimension is
+    computed as a single chunk per slice (with a warning if the estimated
+    per-input slice would exceed ~256 MiB). Other dimensions remain parallel.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _energy_numpy(o: np.ndarray, m: np.ndarray) -> float:
         o_flat = o.flatten()
@@ -456,7 +713,16 @@ def SinkhornDistance(
     -------
     xarray.DataArray, numpy.ndarray, or float
         The Sinkhorn distance.
+
+    Notes
+    -----
+    Scaling: needs the full sample per slice (plus an n×m cost matrix), so
+    the reduction dimension is computed as a single chunk per slice (with a
+    warning if the estimated per-input slice would exceed ~256 MiB; total
+    task memory also includes the cost matrix). Other dimensions remain
+    parallel.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _sinkhorn_numpy(o: np.ndarray, m: np.ndarray, eps: float, n_iter: int) -> float:
         o_flat = o.flatten()
@@ -584,7 +850,12 @@ def MutualInformation(
     Notes
     -----
     The calculation uses a binned joint-histogram approach.
+
+    Scaling: when both inputs are Dask-backed, per-chunk joint histograms
+    are summed over the reduction dimension, so tasks stay bounded by the
+    input chunk size; otherwise the metric falls back to one chunk per slice.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _mi_numpy(o: np.ndarray, m: np.ndarray, bins: int, r_val: Optional[tuple]) -> float:
         o_flat = o.flatten()
@@ -626,6 +897,21 @@ def MutualInformation(
             core_dims = [reduction_dim]
         else:
             core_dims = list(reduction_dim)
+
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            (joint_counts,) = _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=True)
+            tot = joint_counts.sum(("bin_obs", "bin_mod"))
+            tot_safe = xr.where(tot > 0, tot, 1.0)
+            p_xy = joint_counts / tot_safe
+            p_x = p_xy.sum("bin_mod")
+            p_y = p_xy.sum("bin_obs")
+            indep = p_x * p_y
+            indep_safe = xr.where(indep > 0, indep, 1.0)
+            pxy_safe = xr.where(p_xy > 0, p_xy, 1.0)
+            terms = xr.where(p_xy > 0, p_xy * np.log(pxy_safe / indep_safe), 0.0)
+            mi = terms.sum(("bin_obs", "bin_mod"))
+            res = xr.where(tot > 0, mi, np.nan)
+            return _update_history(res, "Mutual Information")
 
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)

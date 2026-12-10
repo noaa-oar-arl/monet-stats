@@ -150,12 +150,14 @@ from .uncertainty import (
 from .utils_stats import (
     _update_history,
     angular_difference,
+    chunk_bytes,
     circlebias,
     circlebias_m,
     correlation,
     mae,
     matchedcompressed,
     matchmasks,
+    recommend_chunks,
     rmse,
 )
 
@@ -322,6 +324,9 @@ __all__ = [
     "rmse",
     "mae",
     "correlation",
+    "chunk_bytes",
+    "recommend_chunks",
+    "stats",
     # performance
     "get_chunk_recommendation",
     "apply_lazy_threshold",
@@ -497,13 +502,22 @@ def stats(
                     res[p_name] = np.nan
 
         try:
-            res["POD"] = POD(obs, mod, threshold, axis=axis)
-            res["FAR"] = FAR(obs, mod, threshold, axis=axis)
-            res["HSS"] = HSS(obs, mod, threshold, axis=axis)
-            res["CSI"] = CSI(obs, mod, threshold, axis=axis)
-            res["TSS"] = TSS(obs, mod, threshold, axis=axis)
-            res["ETS"] = ETS(obs, mod, threshold, axis=axis)
-            res["FBI"] = FBI(obs, mod, threshold, axis=axis)
+            # One contingency table for all table-based scores.
+            from . import contingency_metrics as _cm
+
+            _a, _b, _c, _d = _cm._contingency_table(obs, mod, threshold, None, axis=axis)
+            _helpers = {
+                "POD": _cm._pod_from_counts,
+                "FAR": _cm._far_from_counts,
+                "HSS": _cm._hss_from_counts,
+                "CSI": _cm._csi_from_counts,
+                "TSS": _cm._tss_from_counts,
+                "ETS": _cm._ets_from_counts,
+                "FBI": _cm._fbi_from_counts,
+            }
+            for _kind, _helper in _helpers.items():
+                _v = _helper(obs, _a, _b, _c, _d)
+                res[_kind] = _v.item() if hasattr(_v, "item") and np.ndim(_v) == 0 else _v
             res["BSS_binary"] = BSS_binary(obs, mod, threshold, axis=axis)
         except Exception:
             res["POD"] = np.nan

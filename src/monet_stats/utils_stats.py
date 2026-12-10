@@ -3,7 +3,7 @@ Utility Functions for Statistics (Aero Protocol Compliant).
 """
 
 import warnings
-from typing import Any, Iterable, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -23,7 +23,7 @@ def is_lazy(obj: Any) -> bool:
     Returns
     -------
     bool
-        True if the object contains chunks, False otherwise.
+        True if the object contains chunks (Dask), False otherwise.
     """
     if isinstance(obj, xr.DataArray):
         data = obj.data
@@ -33,6 +33,83 @@ def is_lazy(obj: Any) -> bool:
     return hasattr(obj, "chunks") and obj.chunks is not None
 
 
+# Warn when forcing core dimensions into a single chunk would create a task
+# larger than this (256 MiB). Such operations are inherently slice-bound:
+# they still parallelize over the remaining dimensions, but each task must
+# hold the full reduction slice for one non-core chunk.
+_SINGLE_CHUNK_WARN_BYTES = 256 * 1024 * 1024
+
+
+def _is_dask_backed(obj: Any) -> bool:
+    """Return True if an xarray object is backed by Dask arrays."""
+    if isinstance(obj, xr.DataArray):
+        return type(obj.data).__module__.startswith("dask")
+    if isinstance(obj, xr.Dataset):
+        return any(type(obj[v].data).__module__.startswith("dask") for v in obj.data_vars)
+    return type(obj).__module__.startswith("dask")
+
+
+def _max_itemsize(obj: Any) -> int:
+    """Return the largest dtype itemsize among an object's variables."""
+    if isinstance(obj, xr.Dataset):
+        sizes = [obj[v].dtype.itemsize for v in obj.data_vars]
+        return max(sizes) if sizes else 8
+    if isinstance(obj, xr.DataArray):
+        return obj.dtype.itemsize
+    return np.dtype(np.asarray(obj).dtype).itemsize
+
+
+def _core_task_bytes(obj: Any, dims: Iterable[str]) -> int:
+    """Estimate bytes one task must hold if `dims` are forced to a single chunk."""
+    dims_set = set(dims)
+
+    def _da_bytes(da: xr.DataArray) -> int:
+        chunks = getattr(da.data, "chunks", None)
+        total = 1
+        for ax, d in enumerate(da.dims):
+            if d in dims_set:
+                total *= int(da.sizes[d])
+            elif chunks:
+                total *= int(chunks[ax][0]) if chunks[ax] else int(da.sizes[d])
+            else:
+                total *= int(da.sizes[d])
+        return total * da.dtype.itemsize
+
+    if isinstance(obj, xr.Dataset):
+        return max((_da_bytes(obj[v]) for v in obj.data_vars), default=0)
+    return _da_bytes(obj)  # type: ignore[arg-type]
+
+
+def _warn_if_core_chunk_large(obj: Any, dims: Union[str, Iterable[str]]) -> None:
+    """Warn if single-chunking `dims` would create an oversized task."""
+    dims_list = [dims] if isinstance(dims, str) else list(dims)
+    nbytes = _core_task_bytes(obj, dims_list)
+    if nbytes > _SINGLE_CHUNK_WARN_BYTES:
+        warnings.warn(
+            f"monet-stats: forcing dimension(s) {dims_list} into a single chunk needs ~"
+            f"{nbytes / 1024**2:.0f} MiB per task, which limits parallelism and worker "
+            "memory. Consider smaller chunks along the remaining dimensions "
+            "(see monet_stats.recommend_chunks), or a decomposable metric "
+            "(sum/mean/histogram-based) where available.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _already_single_chunk(obj: Any, dims: Iterable[str]) -> bool:
+    """Return True if every requested dimension is already a single chunk."""
+
+    def _da_single(da: xr.DataArray) -> bool:
+        chunks = getattr(da.data, "chunks", None)
+        if not chunks:
+            return True
+        return all(len(chunks[da.get_axis_num(d)]) <= 1 for d in dims if d in da.dims)
+
+    if isinstance(obj, xr.Dataset):
+        return all(_da_single(obj[v]) for v in obj.data_vars)
+    return _da_single(obj)  # type: ignore[arg-type]
+
+
 def ensure_single_chunk(
     obj: Union[xr.DataArray, xr.Dataset], dim: Union[str, Iterable[str]]
 ) -> Union[xr.DataArray, xr.Dataset]:
@@ -40,7 +117,11 @@ def ensure_single_chunk(
     Ensure specific dimensions are in a single chunk for lazy objects (Aero Protocol).
 
     Required for operations like apply_ufunc(dask='parallelized') that cannot
-    handle chunks along core dimensions.
+    handle chunks along core dimensions. No-op (returns the object
+    unchanged) when the dimensions are already single-chunked. Emits a
+    ``UserWarning`` when the estimated per-input task slice (core dims ×
+    first non-core chunk × itemsize) exceeds 256 MiB, since total task
+    memory will be larger still.
 
     Parameters
     ----------
@@ -62,8 +143,327 @@ def ensure_single_chunk(
     else:
         dims_to_rechunk = list(dim)
 
+    _warn_if_core_chunk_large(obj, dims_to_rechunk)
+    if _already_single_chunk(obj, dims_to_rechunk):
+        return obj
+
+    # Dask/Xarray rechunking
     dims_to_chunk = {d: -1 for d in dims_to_rechunk}
     return obj.chunk(dims_to_chunk)
+
+
+def lazy_quantile(obj: Any, q: Any, dim: Any = None, **kwargs: Any) -> Any:
+    """
+    Compute a quantile without forcing the reduction dimension into one chunk.
+
+    Modern Xarray/Dask can evaluate ``quantile`` over multiple chunks
+    (tree/blockwise reduction), which keeps tasks bounded by the input chunk
+    size and parallelizes over the reduction axis. Older versions and some
+    backends require a single chunk along the core dimension;
+    in that case this helper falls back to ``ensure_single_chunk`` (which
+    warns if the resulting task would be oversized).
+
+    Parameters
+    ----------
+    obj : xarray.DataArray or xarray.Dataset
+        Object to reduce.
+    q : float or iterable of float
+        Quantile(s) in [0, 1], passed to ``obj.quantile``.
+    dim : str, iterable of str, or None, optional
+        Dimension(s) along which to compute the quantile.
+    **kwargs
+        Additional keyword arguments passed to ``obj.quantile``.
+
+    Returns
+    -------
+    xarray.DataArray or xarray.Dataset
+        The quantile result, with the same semantics as ``obj.quantile``.
+    """
+    # Reducing over no dimensions (e.g. a 0-d intermediate after a global
+    # max): quantile is the identity. Xarray's Dask quantile path rejects
+    # dim=[] for lazy objects, so short-circuit before it.
+    if dim is not None and not isinstance(dim, str) and len(list(dim)) == 0:
+        return obj
+
+    def _restore_loop_chunks(result: Any) -> Any:
+        # Xarray's multi-chunk quantile collapses non-reduced dimensions
+        # into a single output chunk; restore the input chunking there.
+        if dim is None or not is_lazy(obj):
+            return result
+        reduce_dims = [dim] if isinstance(dim, str) else list(dim)
+        keep = {
+            d: int(obj.chunksizes[d][0])
+            for d in result.dims
+            if d in getattr(obj, "chunksizes", {}) and d not in reduce_dims
+        }
+        return result.chunk(keep) if keep else result
+
+    try:
+        return _restore_loop_chunks(obj.quantile(q, dim=dim, **kwargs))
+    except (ValueError, TypeError) as exc:
+        if "chunk" not in str(exc).lower():
+            raise
+    if dim is None:
+        dims: Any = list(obj.dims)
+    elif isinstance(dim, str):
+        dims = [dim]
+    else:
+        dims = list(dim)
+    return _restore_loop_chunks(ensure_single_chunk(obj, dims).quantile(q, dim=dim, **kwargs))
+
+
+def chunk_bytes(
+    obj: Union[xr.DataArray, xr.Dataset],
+    chunks: Optional[Dict[str, int]] = None,
+) -> int:
+    """
+    Estimate the uncompressed bytes in the largest chunk of an object.
+
+    Parameters
+    ----------
+    obj : xarray.DataArray or xarray.Dataset
+        Object to measure.
+    chunks : dict, optional
+        Hypothetical chunk sizes per dimension. If None, the object's
+        current chunking is used (full size for non-lazy objects).
+
+    Returns
+    -------
+    int
+        Estimated bytes in the largest chunk.
+    """
+    itemsize = _max_itemsize(obj)
+    total = 1
+    if chunks is not None:
+        for d, size in obj.sizes.items():
+            total *= min(int(chunks.get(d, size)), int(size))
+        return total * itemsize
+
+    def _da_bytes(da: xr.DataArray) -> int:
+        da_chunks = getattr(da.data, "chunks", None)
+        n = 1
+        for ax, d in enumerate(da.dims):
+            if da_chunks and da_chunks[ax]:
+                n *= int(max(da_chunks[ax]))
+            else:
+                n *= int(da.sizes[d])
+        return n * da.dtype.itemsize
+
+    if isinstance(obj, xr.Dataset):
+        return max((_da_bytes(obj[v]) for v in obj.data_vars), default=0)
+    return _da_bytes(obj)
+
+
+def recommend_chunks(
+    obj: Union[xr.DataArray, xr.Dataset],
+    target_bytes: int = 128 * 1024 * 1024,
+) -> Dict[str, int]:
+    """
+    Recommend Dask chunk sizes targeting ``target_bytes`` per chunk.
+
+    Dimensions are reduced largest-first: each dimension in turn is shrunk
+    to the size that would hit the target given the others, until the
+    estimated chunk fits. This is the single implementation behind both
+    ``recommend_chunks`` and ``performance.get_chunk_recommendation``.
+    The result can be passed directly to
+    ``obj.chunk(recommend_chunks(obj))``. Aim for tens to a few hundred MiB
+    per chunk, leaving headroom for the several live arrays a metric
+    (inputs, differences, squares, ...) may hold at once in a worker.
+
+    Parameters
+    ----------
+    obj : xarray.DataArray or xarray.Dataset
+        Object whose dimensions should be chunked.
+    target_bytes : int, optional
+        Target maximum uncompressed bytes per chunk. Default is 128 MiB.
+
+    Returns
+    -------
+    dict
+        Mapping of dimension name to chunk length, covering every dimension.
+
+    Examples
+    --------
+    >>> import xarray as xr
+    >>> import numpy as np
+    >>> from monet_stats.utils_stats import recommend_chunks
+    >>> da = xr.DataArray(np.zeros((10000, 100, 100)), dims=["time", "lat", "lon"])
+    >>> recommend_chunks(da)["time"] < 10000  # time is split
+    True
+    """
+    if target_bytes <= 0:
+        raise ValueError("target_bytes must be positive")
+    itemsize = _max_itemsize(obj)
+    sizes: Dict[str, int] = {d: int(s) for d, s in obj.sizes.items()}
+    total_elements = 1
+    for length in sizes.values():
+        total_elements *= length
+    target_elements = target_bytes / itemsize
+    if target_elements >= total_elements:
+        return dict(sizes)
+
+    chunks = dict(sizes)
+    current = float(total_elements)
+    # Largest dimensions first (stable for ties: declaration order).
+    for dim, size in sorted(sizes.items(), key=lambda kv: kv[1], reverse=True):
+        if current <= target_elements:
+            break
+        other = current / size
+        ideal = max(1, int(target_elements / other))
+        chunks[dim] = min(ideal, size)
+        current = (current / size) * chunks[dim]
+    return chunks
+
+
+def _wrap_partner(arr: Any, dims: Any, coords: Any) -> xr.DataArray:
+    """Wrap an ndarray/raw-chunked-array partner as a DataArray (no compute)."""
+    sub_coords = {d: coords[d] for d in dims if d in coords}
+    if hasattr(arr, "chunks"):
+        return xr.DataArray(arr, dims=dims, coords=sub_coords)
+    return xr.DataArray(np.asanyarray(arr), dims=dims, coords=sub_coords)
+
+
+def _partner_ndim(arr: Any) -> int:
+    return int(arr.ndim) if hasattr(arr, "ndim") else int(np.ndim(arr))
+
+
+def _align_mixed_pair(obs: Any, mod: Any) -> Tuple[Any, Any]:
+    """
+    Wrap an ndarray/raw-chunked-array partner as a DataArray when needed.
+
+    Paired metrics branch on *both* inputs being DataArrays; without this,
+    mixed inputs (e.g. lazy obs + ndarray mod) fall into the NumPy path,
+    which materializes the DataArray (``np.asarray`` triggers compute) and
+    rejects string axes. Wrapping with the DataArray's dims/coords keeps
+    mixed calls on the lazy xarray path. Lower-rank partners are wrapped
+    with the trailing dimensions (NumPy broadcasting alignment), and pairs
+    of raw chunked arrays (e.g. Dask arrays) get invented dim names.
+    No-op for Dataset partners.
+    """
+    try:
+        if isinstance(obs, xr.DataArray) and not isinstance(mod, (xr.DataArray, xr.Dataset)):
+            nd = _partner_ndim(mod)
+            if nd <= obs.ndim:
+                dims = list(obs.dims[obs.ndim - nd :]) if nd else []
+                mod = _wrap_partner(mod, dims, obs.coords)
+        elif isinstance(mod, xr.DataArray) and not isinstance(obs, (xr.DataArray, xr.Dataset)):
+            nd = _partner_ndim(obs)
+            if nd <= mod.ndim:
+                dims = list(mod.dims[mod.ndim - nd :]) if nd else []
+                obs = _wrap_partner(obs, dims, mod.coords)
+            else:
+                lead = [f"dim_{i}" for i in range(nd - mod.ndim)]
+                obs = _wrap_partner(obs, lead + list(mod.dims), mod.coords)
+        elif (
+            hasattr(obs, "chunks")
+            and hasattr(mod, "chunks")
+            and not isinstance(obs, (xr.DataArray, xr.Dataset))
+            and not isinstance(mod, (xr.DataArray, xr.Dataset))
+        ):
+            ond, mnd = _partner_ndim(obs), _partner_ndim(mod)
+            if ond >= mnd:
+                dims = [f"dim_{i}" for i in range(ond)]
+                obs = _wrap_partner(obs, dims, {})
+                mod = _wrap_partner(mod, dims[ond - mnd :], {})
+            else:
+                dims = [f"dim_{i}" for i in range(mnd)]
+                mod = _wrap_partner(mod, dims, {})
+                obs = _wrap_partner(obs, dims[mnd - ond :], {})
+    except Exception:
+        pass
+
+    # Unify chunking for lazy pairs: arithmetic on mismatched chunks makes
+    # Dask refine to the union partition (e.g. chunk sizes 97 vs 31 become
+    # 43 irregular blocks), exploding task counts. Rechunking mod to obs's
+    # spec is one clean pass and keeps block sizes predictable.
+    if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        try:
+            if _is_dask_backed(obs) and _is_dask_backed(mod):
+                shared = [d for d in obs.dims if d in mod.dims]
+                obs_spec = {d: obs.chunksizes[d] for d in shared}
+                if obs_spec != {d: mod.chunksizes[d] for d in shared}:
+                    mod = mod.chunk(obs_spec)
+        except Exception:
+            pass
+    return obs, mod
+
+
+def _align_ensemble_pair(ensemble: Any, obs: Any, axis: Any) -> Tuple[Any, Any]:
+    """
+    Wrap an ndarray partner for ensemble metrics (CRPS, rank histogram, …).
+
+    ``obs`` has one fewer dimension than ``ensemble`` (no ensemble axis).
+    Wrapping keeps mixed calls (lazy ensemble + ndarray obs, or vice versa
+    with an integer ``axis``) on the lazy xarray path instead of falling
+    back to eager NumPy.
+    """
+    try:
+        if isinstance(ensemble, xr.DataArray) and not isinstance(obs, (xr.DataArray, xr.Dataset)):
+            ens_dim = ensemble.dims[axis] if isinstance(axis, int) else axis
+            if ens_dim in ensemble.dims:
+                obs_dims = [d for d in ensemble.dims if d != ens_dim]
+                if _partner_ndim(obs) == len(obs_dims):
+                    obs = _wrap_partner(obs, obs_dims, ensemble.coords)
+        elif (
+            isinstance(obs, xr.DataArray)
+            and not isinstance(ensemble, (xr.DataArray, xr.Dataset))
+            and isinstance(axis, int)
+        ):
+            ax = axis if axis >= 0 else obs.ndim + axis
+            if 0 <= ax <= obs.ndim and _partner_ndim(ensemble) == obs.ndim + 1:
+                ens_dims = list(obs.dims)
+                ens_dims.insert(ax, "ensemble")
+                ensemble = _wrap_partner(ensemble, ens_dims, obs.coords)
+        elif (
+            hasattr(ensemble, "chunks")
+            and not isinstance(ensemble, (xr.DataArray, xr.Dataset))
+            and isinstance(axis, int)
+        ):
+            # Raw chunked ensemble (e.g. Dask array): invent dim names.
+            ax = axis if axis >= 0 else ensemble.ndim + axis
+            if 0 <= ax < ensemble.ndim:
+                ens_dims = [f"dim_{i}" for i in range(ensemble.ndim)]
+                obs_dims = [d for i, d in enumerate(ens_dims) if i != ax]
+                if _partner_ndim(obs) == len(obs_dims) and not isinstance(obs, (xr.DataArray, xr.Dataset)):
+                    ensemble = _wrap_partner(ensemble, ens_dims, {})
+                    obs = _wrap_partner(obs, obs_dims, {})
+                elif isinstance(obs, xr.DataArray) and _partner_ndim(obs) == len(obs_dims):
+                    ensemble = _wrap_partner(ensemble, ens_dims, obs.coords)
+    except Exception:
+        pass
+
+    # Unify non-ensemble chunking for lazy pairs (see _align_mixed_pair).
+    if isinstance(ensemble, xr.DataArray) and isinstance(obs, xr.DataArray):
+        try:
+            if _is_dask_backed(ensemble) and _is_dask_backed(obs):
+                ens_dim = ensemble.dims[axis] if isinstance(axis, int) else axis
+                shared = [d for d in obs.dims if d in ensemble.dims and d != ens_dim]
+                ens_spec = {d: ensemble.chunksizes[d] for d in shared}
+                if ens_spec != {d: obs.chunksizes[d] for d in shared}:
+                    obs = obs.chunk(ens_spec)
+        except Exception:
+            pass
+    return ensemble, obs
+
+
+def _numpy_axis(ref: Any, axis: Any) -> Any:
+    """
+    Resolve an axis specification to integer position(s) for NumPy paths.
+
+    Single-input metrics (e.g. ``MP`` uses only mod, ``NO`` only obs) fall
+    back to NumPy when their *used* input is an ndarray, even if the unused
+    partner is a DataArray carrying dimension names. This maps string
+    axes (or names resolved from ``ref``) to positions in ``ref.dims``.
+    Returns ``axis`` unchanged when ``ref`` is not a DataArray.
+    """
+    if not isinstance(ref, xr.DataArray):
+        return axis
+    resolved = _resolve_axis_to_dim(ref, axis)
+    if resolved is None:
+        return None
+    if isinstance(resolved, str):
+        return ref.dims.index(resolved)
+    return tuple(ref.dims.index(d) for d in resolved)
 
 
 def _resolve_axis_to_dim(

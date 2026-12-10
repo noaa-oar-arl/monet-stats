@@ -16,7 +16,7 @@ from .correlation_metrics import pearsonr as stats_pearsonr
 from .efficiency_metrics import NSE
 from .error_metrics import CRMSE, IOA, MAE, MAPE, MASE, MB, RMSE, MedAE, sMAPE
 from .relative_metrics import FB, FE, NMB, NME
-from .utils_stats import _update_history, correlation, mae, rmse
+from .utils_stats import _update_history, correlation, mae, recommend_chunks, rmse
 
 
 class PerformanceBenchmark:
@@ -44,8 +44,8 @@ class PerformanceBenchmark:
         backend : str, optional
             Backend to use ('numpy', 'xarray', or 'dask'). Default is 'numpy'.
         chunks : Optional[Dict[str, int]], optional
-            Dask chunk sizes if backend is 'dask'. If None, defaults to {'time': 12500000}
-            (approx 100MB for float64).
+            Dask chunk sizes if backend is 'dask'. If None, chunk sizes are
+            chosen by ``monet_stats.recommend_chunks`` (~128 MiB target).
 
         Returns
         -------
@@ -65,8 +65,9 @@ class PerformanceBenchmark:
 
             if backend == "dask":
                 if chunks is None:
-                    # ~100MB chunk size for float64 (8 bytes per element)
-                    chunks = {"time": 12500000}
+                    # Byte-targeted chunks (~128 MiB) instead of a fixed
+                    # element count, which ignores dtype and other dims.
+                    chunks = recommend_chunks(obs)
                 obs = obs.chunk(chunks)
                 mod = mod.chunk(chunks)
             return obs, mod
