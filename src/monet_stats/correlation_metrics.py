@@ -11,6 +11,7 @@ from .error_metrics import IOA, RMSE, IOA_m
 from .utils_stats import (
     _align_mixed_pair,
     _finite_pairs,
+    _ioa_sums,
     _is_dask_backed,
     _nanmask_inputs,
     _resolve_axis_to_dim,
@@ -649,9 +650,14 @@ def d1(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        num = abs(obs - mod).sum(dim=dim)
-        mean_obs = obs.mean(dim=dim)
-        denom = (abs(mod - mean_obs) + abs(obs - mean_obs)).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs, mod, dim, mean_paired=True, mask_kind="finite", num_kind="abs", denom_mode="both", denom_kind="abs"
+            )
+        else:
+            num = abs(obs - mod).sum(dim=dim)
+            mean_obs = obs.mean(dim=dim)
+            denom = (abs(mod - mean_obs) + abs(obs - mean_obs)).sum(dim=dim)
         result = 1.0 - (num / denom)
         result = xr.where((num == 0) & (denom == 0), 1.0, result)
         result = xr.where((num != 0) & (denom == 0), -np.inf, result)
@@ -713,8 +719,13 @@ def E1(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        num = abs(obs - mod).sum(dim=dim)
-        denom = abs(obs - obs.mean(dim=dim)).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs, mod, dim, mean_paired=True, mask_kind="finite", num_kind="abs", denom_mode="obs"
+            )
+        else:
+            num = abs(obs - mod).sum(dim=dim)
+            denom = abs(obs - obs.mean(dim=dim)).sum(dim=dim)
         result = 1.0 - (num / denom)
         result = xr.where((num == 0) & (denom == 0), 1.0, result)
         result = xr.where((num != 0) & (denom == 0), -np.inf, result)
@@ -782,9 +793,22 @@ def WDIOA_m(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        obsmean = obs.mean(dim=dim)
-        num = (abs(circlebias_m(obs - mod))).sum(dim=dim)
-        denom = (abs(circlebias_m(mod - obsmean)) + abs(circlebias_m(obs - obsmean))).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs,
+                mod,
+                dim,
+                mean_paired=True,
+                mask_kind="finite",
+                num_kind="abs",
+                denom_mode="both",
+                denom_kind="abs",
+                circular=True,
+            )
+        else:
+            obsmean = obs.mean(dim=dim)
+            num = (abs(circlebias_m(obs - mod))).sum(dim=dim)
+            denom = (abs(circlebias_m(mod - obsmean)) + abs(circlebias_m(obs - obsmean))).sum(dim=dim)
 
         result = 1.0 - (num / denom)
         result = xr.where(denom == 0, 1.0, result)
@@ -852,9 +876,22 @@ def WDIOA(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        num = abs(circlebias(obs - mod)).sum(dim=dim)
-        mean_obs = obs.mean(dim=dim)
-        denom = (abs(circlebias(mod - mean_obs)) + abs(circlebias(obs - mean_obs))).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs,
+                mod,
+                dim,
+                mean_paired=True,
+                mask_kind="finite",
+                num_kind="abs",
+                denom_mode="both",
+                denom_kind="abs",
+                circular=True,
+            )
+        else:
+            num = abs(circlebias(obs - mod)).sum(dim=dim)
+            mean_obs = obs.mean(dim=dim)
+            denom = (abs(circlebias(mod - mean_obs)) + abs(circlebias(obs - mean_obs))).sum(dim=dim)
 
         result = 1.0 - (num / denom)
         result = xr.where(denom == 0, 1.0, result)
@@ -1786,9 +1823,14 @@ def E1_prime(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
-        obs_mean = obs.mean(dim=dim)
-        num = abs(obs - mod).sum(dim=dim)
-        denom = abs(obs - obs_mean).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs, mod, dim, mean_paired=False, mask_kind="notnan", num_kind="abs", denom_mode="obs"
+            )
+        else:
+            obs_mean = obs.mean(dim=dim)
+            num = abs(obs - mod).sum(dim=dim)
+            denom = abs(obs - obs_mean).sum(dim=dim)
         # Handle case where denominator is 0
         result = 1.0 - (num / denom)
         result = xr.where((num == 0) & (denom == 0), 1.0, result)
@@ -1860,9 +1902,14 @@ def IOA_prime(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
-        obsmean = obs.mean(dim=dim)
-        num = ((obs - mod) ** 2).sum(dim=dim)
-        denom = ((abs(mod - obsmean) + abs(obs - obsmean)) ** 2).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs, mod, dim, mean_paired=False, mask_kind="notnan", num_kind="sq", denom_mode="both", denom_kind="sq"
+            )
+        else:
+            obsmean = obs.mean(dim=dim)
+            num = ((obs - mod) ** 2).sum(dim=dim)
+            denom = ((abs(mod - obsmean) + abs(obs - obsmean)) ** 2).sum(dim=dim)
         # Handle case where denominator is 0
         result = 1.0 - (num / denom)
         result = xr.where((num == 0) & (denom == 0), 1.0, result)

@@ -8,7 +8,7 @@ import numpy as np
 import xarray as xr
 from scipy.ndimage import uniform_filter
 
-from .utils_stats import _align_mixed_pair, _resolve_axis_to_dim, _update_history
+from .utils_stats import _align_mixed_pair, _is_dask_backed, _resolve_axis_to_dim, _update_history
 
 
 def _uniform_filter(data: np.ndarray, window_size: int) -> np.ndarray:
@@ -54,6 +54,51 @@ def _window_fractions(obs, mod, dims, size, threshold, boundary, min_coverage):
         totals = totals.isel({longitude: slice(left, left + obs.sizes[longitude])})
     denominator = totals.valid.where(totals.valid >= min_coverage * size ** len(dims))
     return totals.obs / denominator, totals.mod / denominator
+
+
+def _fss_partials(obs_frac, mod_frac, dims):
+    """One-pass FSS partials [n_both, Σdiff², n_o, Σof², n_m, Σmf², Σ(of²+mf²)]."""
+    dims_list = [dims] if isinstance(dims, str) else list(dims)
+    noncore = [d for d in obs_frac.dims if d not in dims_list]
+    if mod_frac.dims != obs_frac.dims:
+        mod_frac = mod_frac.transpose(*obs_frac.dims)
+    order = [*noncore, *dims_list]
+    o_t = obs_frac.transpose(*order)
+    m_t = mod_frac.transpose(*order)
+    n_non = len(noncore)
+    core_axes = tuple(range(n_non, n_non + len(dims_list)))
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+    out_chunks = tuple((1,) * len(o_t.chunksizes[d]) if d in dims_list else tuple(o_t.chunksizes[d]) for d in order) + (
+        (7,),
+    )
+
+    def _p(o_blk, m_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        vo = ~np.isnan(o)
+        vm = ~np.isnan(m)
+        both = vo & vm
+        diff2 = np.where(both, (o - m) ** 2, 0.0)
+        return np.stack(
+            [
+                both.sum(axis=core_axes, keepdims=True).astype(float),
+                diff2.sum(axis=core_axes, keepdims=True),
+                vo.sum(axis=core_axes, keepdims=True).astype(float),
+                np.where(vo, o * o, 0.0).sum(axis=core_axes, keepdims=True),
+                vm.sum(axis=core_axes, keepdims=True).astype(float),
+                np.where(vm, m * m, 0.0).sum(axis=core_axes, keepdims=True),
+                np.where(both, o * o + m * m, 0.0).sum(axis=core_axes, keepdims=True),
+            ],
+            axis=-1,
+        ).astype(float)
+
+    partials = xr.DataArray(
+        o_t.data.map_blocks(_p, m_t.data, dtype=float, new_axis=[len(order)], chunks=out_chunks),
+        dims=[*order, "partial"],
+        coords={**coords, "partial": np.arange(7)},
+    ).sum(dims_list)
+    names = ["n_both", "diff2", "n_o", "of2", "n_m", "mf2", "both2"]
+    return {name: partials.isel(partial=i).drop_vars("partial", errors="ignore") for i, name in enumerate(names)}
 
 
 def FSS(
@@ -117,8 +162,13 @@ def FSS(
         dims = _resolve_axis_to_dim(obs, dim if dim is not None else axis)
         dims = [dims] if isinstance(dims, str) else list(dims)
         obs_frac, mod_frac = _window_fractions(obs, mod, dims, window_size, threshold, boundary, min_coverage)
-        numerator = ((obs_frac - mod_frac) ** 2).sum(dims, min_count=1)
-        denominator = (obs_frac**2 + mod_frac**2).sum(dims, min_count=1)
+        if _is_dask_backed(obs_frac) and _is_dask_backed(mod_frac):
+            _p = _fss_partials(obs_frac, mod_frac, dims)
+            numerator = _p["diff2"].where(_p["n_both"] > 0)
+            denominator = _p["both2"].where(_p["n_both"] > 0)
+        else:
+            numerator = ((obs_frac - mod_frac) ** 2).sum(dims, min_count=1)
+            denominator = (obs_frac**2 + mod_frac**2).sum(dims, min_count=1)
         result = 1.0 - numerator / denominator.where(denominator > 0)
         if labeled:
             return _update_history(result, "Fractions Skill Score (FSS)")
@@ -146,8 +196,13 @@ def FSS(
         obs_frac = obs_binary.rolling(dim=roll_kwargs, center=True).mean()
         mod_frac = mod_binary.rolling(dim=roll_kwargs, center=True).mean()
 
-        mse = ((obs_frac - mod_frac) ** 2).mean(dim=roll_dims)
-        mse_ref = (obs_frac**2).mean(dim=roll_dims) + (mod_frac**2).mean(dim=roll_dims)
+        if _is_dask_backed(obs_frac) and _is_dask_backed(mod_frac):
+            _p = _fss_partials(obs_frac, mod_frac, roll_dims)
+            mse = _p["diff2"] / _p["n_both"].where(_p["n_both"] > 0)
+            mse_ref = _p["of2"] / _p["n_o"].where(_p["n_o"] > 0) + _p["mf2"] / _p["n_m"].where(_p["n_m"] > 0)
+        else:
+            mse = ((obs_frac - mod_frac) ** 2).mean(dim=roll_dims)
+            mse_ref = (obs_frac**2).mean(dim=roll_dims) + (mod_frac**2).mean(dim=roll_dims)
 
         res = xr.where(mse_ref == 0, 1.0, 1 - (mse / mse_ref))
         return _update_history(res, "Fractions Skill Score (FSS)")

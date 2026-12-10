@@ -10,6 +10,8 @@ import xarray as xr
 from .utils_stats import (
     _align_mixed_pair,
     _finite_pairs,
+    _ioa_sums,
+    _is_dask_backed,
     _nanmask_inputs,
     _numpy_axis,
     _prepare_weights,
@@ -1863,9 +1865,14 @@ def IOA(
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
-        obs_mean = obs.mean(dim=dim)
-        num = ((obs - mod) ** 2).sum(dim=dim)
-        denom = ((abs(mod - obs_mean) + abs(obs - obs_mean)) ** 2).sum(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            _, num, denom = _ioa_sums(
+                obs, mod, dim, mean_paired=True, mask_kind="finite", num_kind="sq", denom_mode="both", denom_kind="sq"
+            )
+        else:
+            obs_mean = obs.mean(dim=dim)
+            num = ((obs - mod) ** 2).sum(dim=dim)
+            denom = ((abs(mod - obs_mean) + abs(obs - obs_mean)) ** 2).sum(dim=dim)
         result = 1.0 - (num / denom)
         return _update_history(result, "IOA")
     else:
@@ -2322,6 +2329,15 @@ def COE(
     -------
     numpy.number, numpy.ndarray, or xarray.DataArray
         Center of mass error (Euclidean distance between centroids).
+
+    Notes
+    -----
+    Units differ by backend by design: the xarray path computes centroids
+    in numeric *coordinate* units when coordinates exist for the reduced
+    dimensions (falling back to dimensionless indices otherwise), while the
+    NumPy path always uses dimensionless array indices. With coordinate
+    spacing ``s``, xarray results therefore scale by ``s`` per dimension
+    relative to the NumPy path.
 
     Examples
     --------

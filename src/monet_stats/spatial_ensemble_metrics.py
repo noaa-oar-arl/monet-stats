@@ -267,6 +267,51 @@ def spread_rmse(
     return _update_history(result, "Ensemble spread and RMSE")
 
 
+def _ensemble_mean_std(ensemble: xr.DataArray, e_dim: str):
+    """Ensemble mean/std over ``e_dim`` via two partials passes (skipna)."""
+    noncore = [d for d in ensemble.dims if d != e_dim]
+    order = [*noncore, e_dim]
+    e_t = ensemble.transpose(*order)
+    n_non = len(noncore)
+    coords = {d: e_t.coords[d] for d in noncore if d in e_t.coords}
+    out_chunks = tuple((1,) * len(e_t.chunksizes[e_dim]) if d == e_dim else tuple(e_t.chunksizes[d]) for d in order)
+
+    def _wrap(partials_da, ncomp):
+        return xr.DataArray(partials_da, dims=[*order, "partial"], coords={**coords, "partial": np.arange(ncomp)}).sum(
+            e_dim
+        )
+
+    def _p1(blk):
+        v = np.asarray(blk, dtype=np.float64)
+        valid = ~np.isnan(v)
+        return np.stack(
+            [valid.sum(axis=-1, keepdims=True).astype(float), np.where(valid, v, 0.0).sum(axis=-1, keepdims=True)],
+            axis=-1,
+        ).astype(float)
+
+    p1 = _wrap(e_t.data.map_blocks(_p1, dtype=float, new_axis=[len(order)], chunks=out_chunks + ((2,),)), 2)
+    n_valid = p1.isel(partial=0).drop_vars("partial", errors="ignore")
+    ens_mean = (p1.isel(partial=1) / n_valid.where(n_valid > 0)).drop_vars("partial", errors="ignore")
+
+    mean_data = ens_mean.data
+    for _ in range(1):
+        mean_data = mean_data[..., None]
+    if noncore:
+        mean_data = mean_data.rechunk(tuple(e_t.chunksizes[d] for d in noncore) + ((1,),))
+
+    def _p2(blk, mean_blk):
+        v = np.asarray(blk, dtype=np.float64)
+        valid = ~np.isnan(v)
+        mo = np.asarray(mean_blk, dtype=np.float64).reshape(*np.asarray(mean_blk).shape[:n_non], 1)
+        centered = np.where(valid, v - mo, 0.0)
+        return (centered * centered).sum(axis=-1, keepdims=True)[..., None].astype(float)
+
+    p2_da = e_t.data.map_blocks(_p2, mean_data, dtype=float, new_axis=[len(order)], chunks=out_chunks + ((1,),))
+    ss = xr.DataArray(p2_da, dims=[*order, "partial"], coords={**coords, "partial": np.arange(1)}).sum(e_dim)
+    var = (ss.isel(partial=0) / n_valid.where(n_valid > 0)).drop_vars("partial", errors="ignore")
+    return ens_mean, np.sqrt(var)
+
+
 def spread_error(
     ensemble: Union[xr.DataArray, np.ndarray],
     obs: Union[xr.DataArray, np.ndarray],
@@ -310,8 +355,11 @@ def spread_error(
         if isinstance(axis, int):
             e_dim = ensemble.dims[axis]
 
-        spread_field = ensemble.std(dim=e_dim)
-        ens_mean_field = ensemble.mean(dim=e_dim)
+        if _is_dask_backed(ensemble) and _is_dask_backed(obs):
+            ens_mean_field, spread_field = _ensemble_mean_std(ensemble, e_dim)
+        else:
+            spread_field = ensemble.std(dim=e_dim)
+            ens_mean_field = ensemble.mean(dim=e_dim)
         error_field = abs(ens_mean_field - obs)
 
         # Average over specified dimensions (or all remaining)

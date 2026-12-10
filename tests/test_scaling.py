@@ -651,6 +651,100 @@ def test_eager_lazy_consistency_asymmetric_nan():
             )
 
 
+def test_ioa_family_kernels_lazy_matches_eager(data):
+    from monet_stats.correlation_metrics import E1, WDIOA, E1_prime, IOA_prime, WDIOA_m, d1
+    from monet_stats.error_metrics import IOA
+
+    obs_np, mod_np, coords = data
+    obs = _lazy(obs_np, coords, 40)
+    mod = _lazy(mod_np, coords, 40)
+    obs_e = xr.DataArray(obs_np, dims=DIMS, coords=coords)
+    mod_e = xr.DataArray(mod_np, dims=DIMS, coords=coords)
+    for fn in (IOA, IOA_prime, d1, E1, E1_prime, WDIOA, WDIOA_m):
+        res = fn(obs, mod, axis="time")
+        assert hasattr(res.data, "chunks"), fn.__name__
+        np.testing.assert_allclose(res.compute().values, fn(obs_e, mod_e, axis="time").values, equal_nan=True)
+
+
+def test_spread_error_fss_lazy_matches_eager():
+    from monet_stats.spatial_ensemble_metrics import spread_error
+    from monet_stats.spatial_skill_metrics import FSS
+
+    rng = np.random.default_rng(2)
+    ens = rng.random((8, 120, 6))
+    obs = rng.random((120, 6))
+    ens_d = xr.DataArray(ens, dims=["member", "t", "x"]).chunk({"member": 3, "t": 29})
+    obs_d = xr.DataArray(obs, dims=["t", "x"]).chunk({"t": 31})
+    s_lazy, e_lazy = spread_error(ens_d, obs_d, axis="member", dim="t")
+    s_eager, e_eager = spread_error(
+        xr.DataArray(ens, dims=["member", "t", "x"]), xr.DataArray(obs, dims=["t", "x"]), axis="member", dim="t"
+    )
+    np.testing.assert_allclose(s_lazy.compute().values, s_eager.values, equal_nan=True)
+    np.testing.assert_allclose(e_lazy.compute().values, e_eager.values, equal_nan=True)
+
+    field_o = rng.random((60, 14, 13))
+    field_m = field_o + rng.normal(0, 0.1, field_o.shape)
+    fo_d = xr.DataArray(field_o, dims=["t", "lat", "lon"]).chunk({"t": 13, "lat": 5})
+    fm_d = xr.DataArray(field_m, dims=["t", "lat", "lon"]).chunk({"t": 17, "lon": 6})
+    fo_e = xr.DataArray(field_o, dims=["t", "lat", "lon"])
+    fm_e = xr.DataArray(field_m, dims=["t", "lat", "lon"])
+    for kwargs in ({}, {"boundary": "valid"}, {"boundary": "periodic"}):
+        res = FSS(fo_d, fm_d, window_size=3, threshold=0.5, dim=["lat", "lon"], **kwargs)
+        assert hasattr(res.data, "chunks")
+        np.testing.assert_allclose(
+            res.compute().values, FSS(fo_e, fm_e, window_size=3, threshold=0.5, dim=["lat", "lon"], **kwargs).values
+        )
+
+
+def test_coe_coordinate_units_contract():
+    from monet_stats.error_metrics import COE
+
+    obs_np = np.zeros((5, 5))
+    obs_np[2, 2] = 1.0
+    mod_np = np.zeros((5, 5))
+    mod_np[3, 3] = 1.0
+    # NumPy path: dimensionless indices.
+    np.testing.assert_allclose(COE(obs_np, mod_np), np.sqrt(2))
+    # Xarray path with numeric coordinates: coordinate units (spacing 10).
+    coords = {"y": np.arange(5) * 10.0, "x": np.arange(5) * 10.0}
+    obs = xr.DataArray(obs_np, dims=["y", "x"], coords=coords)
+    mod = xr.DataArray(mod_np, dims=["y", "x"], coords=coords)
+    np.testing.assert_allclose(float(COE(obs, mod).values), np.sqrt(200.0))
+
+
+def test_mixed_eager_dask_histogram(data):
+    obs_np, mod_np, coords = data
+    obs_lazy = _lazy(obs_np, coords, 40)
+    mod_eager = xr.DataArray(mod_np, dims=DIMS, coords=coords)
+    res = KLDivergence(obs_lazy, mod_eager, dim="time", bins=8)
+    assert hasattr(res.data, "chunks")
+    expected = np.array(
+        [KLDivergence(obs_np[:, i, j], mod_np[:, i, j], bins=8) for i in range(12) for j in range(10)]
+    ).reshape(12, 10)
+    np.testing.assert_allclose(res.compute().values, expected, equal_nan=True)
+
+
+def test_rectilinear_bounds_lazy_construction():
+    from monet_stats.analysis import calculate_grid_area
+
+    lat = np.array([0.0, 10, 20, 30])
+    lon = np.array([0.0, 10, 20, 30])
+    lat_b = np.stack([lat - 5, lat + 5], axis=-1)
+    lon_b = np.stack([lon - 5, lon + 5], axis=-1)
+    ds = xr.Dataset(
+        {"v": (("lat", "lon"), np.ones((4, 4)))},
+        coords={
+            "lat": ("lat", lat, {"bounds": "lat_bnds"}),
+            "lon": ("lon", lon, {"bounds": "lon_bnds"}),
+            "lat_bnds": (("lat", "bounds"), lat_b),
+            "lon_bnds": (("lon", "bounds"), lon_b),
+        },
+    )
+    area_lazy = calculate_grid_area(ds.chunk({"lat": 2, "lon": 2}))
+    assert hasattr(area_lazy.data, "chunks")
+    np.testing.assert_allclose(area_lazy.compute().values, calculate_grid_area(ds).values)
+
+
 def test_recommend_chunks_targets_bytes():
     import dask.array as da
 

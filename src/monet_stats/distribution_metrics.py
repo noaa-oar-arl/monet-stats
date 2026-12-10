@@ -110,6 +110,24 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
     order = [*noncore, *core_dims]
     o_t = obs.transpose(*order)
     m_t = mod.transpose(*order)
+    # Mixed pairs: wrap the eager partner as a lazily-chunked Dask array
+    # (references the in-memory array; no computation) so the chunk-parallel
+    # path applies whenever either input is Dask-backed.
+    if _is_dask_backed(o_t) != _is_dask_backed(m_t):
+        import dask.array as _da
+
+        if not _is_dask_backed(o_t):
+            o_t = xr.DataArray(
+                _da.from_array(o_t.data, chunks=tuple(m_t.chunksizes[d][0] for d in order)),
+                dims=order,
+                coords=o_t.coords,
+            )
+        if not _is_dask_backed(m_t):
+            m_t = xr.DataArray(
+                _da.from_array(m_t.data, chunks=tuple(o_t.chunksizes[d][0] for d in order)),
+                dims=order,
+                coords=m_t.coords,
+            )
     coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
     core_axes_t = tuple(range(n_noncore, n_noncore + n_core))
 
@@ -613,7 +631,7 @@ def KLDivergence(
         else:
             core_dims = list(reduction_dim)
 
-        if _is_dask_backed(obs) and _is_dask_backed(mod):
+        if _is_dask_backed(obs) or _is_dask_backed(mod):
             counts_o, counts_m, width = _chunked_histograms(obs, mod, core_dims, bins, bin_range)
             dens_o, tot_o = _density(counts_o, width, bins)
             dens_m, tot_m = _density(counts_m, width, bins)
@@ -740,7 +758,7 @@ def JensenShannonDivergence(
         else:
             core_dims = list(reduction_dim)
 
-        if _is_dask_backed(obs) and _is_dask_backed(mod):
+        if _is_dask_backed(obs) or _is_dask_backed(mod):
             counts_o, counts_m, width = _chunked_histograms(obs, mod, core_dims, bins, bin_range)
             dens_o, tot_o = _density(counts_o, width, bins)
             dens_m, tot_m = _density(counts_m, width, bins)
@@ -1087,7 +1105,7 @@ def MutualInformation(
         else:
             core_dims = list(reduction_dim)
 
-        if _is_dask_backed(obs) and _is_dask_backed(mod):
+        if _is_dask_backed(obs) or _is_dask_backed(mod):
             (joint_counts,) = _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=True, paired_range=True)
             tot = joint_counts.sum(("bin_obs", "bin_mod"))
             tot_safe = xr.where(tot > 0, tot, 1.0)

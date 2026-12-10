@@ -490,6 +490,104 @@ def _numpy_axis(ref: Any, axis: Any) -> Any:
     return tuple(ref.dims.index(d) for d in resolved)
 
 
+def _ioa_sums(obs, mod, dim, *, mean_paired, mask_kind, num_kind, denom_mode, denom_kind="sq", circular=False):
+    """
+    Two-pass IOA-family sums for aligned Dask-backed DataArrays.
+
+    Pass 1 computes the observation mean (paired-finite when ``mean_paired``
+    else unpaired over valid obs). Pass 2 computes numerator and denominator
+    partials with centering inside the block. ``mask_kind`` is ``"finite"``
+    (both-finite pairing) or ``"notnan"`` (skipna pairing, inf included),
+    matching each caller's historical lazy masking. ``denom_mode="both"``
+    sums ``(|cm|+|co|)²`` over paired samples; ``"obs"`` sums ``|co|`` over
+    valid obs samples. ``circular`` wraps differences to [-180, 180).
+    Returns ``(mean_obs, num, denom)`` DataArrays over the non-core dims.
+    """
+    dims = [dim] if isinstance(dim, str) else list(dim)
+    noncore = [d for d in obs.dims if d not in dims]
+    if mod.dims != obs.dims and set(mod.dims) == set(obs.dims):
+        mod = mod.transpose(*obs.dims)
+    obs_b, mod_b = xr.broadcast(obs, mod)
+    order = [*noncore, *dims]
+    o_t = obs_b.transpose(*order)
+    m_t = mod_b.transpose(*order)
+    n_non = len(noncore)
+    n_core = len(dims)
+    core_axes = tuple(range(n_non, n_non + n_core))
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+    out_chunks = tuple((1,) * len(o_t.chunksizes[d]) if d in dims else tuple(o_t.chunksizes[d]) for d in order)
+
+    def _wrap(da, ncomp):
+        return xr.DataArray(da, dims=[*order, "partial"], coords={**coords, "partial": np.arange(ncomp)}).sum(dims)
+
+    def _paired_mask(o, m):
+        if mask_kind == "finite":
+            return np.isfinite(o) & np.isfinite(m)
+        return ~np.isnan(o) & ~np.isnan(m)
+
+    def _obs_mask(o):
+        return np.isfinite(o) if mask_kind == "finite" else ~np.isnan(o)
+
+    def _p1(o_blk, m_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        mask = _paired_mask(o, m) if mean_paired else _obs_mask(o)
+        return np.stack(
+            [
+                mask.sum(axis=core_axes, keepdims=True).astype(float),
+                np.where(mask, o, 0.0).sum(axis=core_axes, keepdims=True),
+            ],
+            axis=-1,
+        ).astype(float)
+
+    p1 = _wrap(o_t.data.map_blocks(_p1, m_t.data, dtype=float, new_axis=[len(order)], chunks=out_chunks + ((2,),)), 2)
+    n_mean = p1.isel(partial=0).drop_vars("partial", errors="ignore")
+    mean_o = (p1.isel(partial=1) / n_mean.where(n_mean > 0)).drop_vars("partial", errors="ignore")
+
+    def _expand_mean(arr):
+        out = arr
+        for _ in range(n_core):
+            out = out[..., None]
+        return out
+
+    if noncore:
+        _spec = tuple(o_t.chunksizes[d] for d in noncore)
+        mean_data = _expand_mean(mean_o.data.rechunk(_spec))
+    else:
+        mean_data = _expand_mean(mean_o.data)
+
+    def _cb(x):
+        return (x + 180.0) % 360.0 - 180.0 if circular else x
+
+    def _p2(o_blk, m_blk, mo_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        mo_arr = np.asarray(mo_blk, dtype=np.float64)
+        mo = mo_arr.reshape(*mo_arr.shape[:n_non], *([1] * n_core))
+        paired = _paired_mask(o, m)
+        with np.errstate(invalid="ignore"):
+            d = _cb(np.where(paired, o - m, 0.0))
+            co = _cb(o - mo)
+            cm = _cb(m - mo)
+        num_vals = d * d if num_kind == "sq" else np.abs(d)
+        num = np.where(paired, num_vals, 0.0).sum(axis=core_axes, keepdims=True)
+        if denom_mode == "both":
+            denom_vals = (np.abs(cm) + np.abs(co)) ** 2 if denom_kind == "sq" else (np.abs(cm) + np.abs(co))
+            denom = np.where(paired, denom_vals, 0.0).sum(axis=core_axes, keepdims=True)
+        else:
+            omask = paired if mean_paired else _obs_mask(o)
+            denom = np.where(omask, np.abs(co), 0.0).sum(axis=core_axes, keepdims=True)
+        return np.stack([num, denom], axis=-1).astype(float)
+
+    p2 = _wrap(
+        o_t.data.map_blocks(_p2, m_t.data, mean_data, dtype=float, new_axis=[len(order)], chunks=out_chunks + ((2,),)),
+        2,
+    )
+    num = p2.isel(partial=0).drop_vars("partial", errors="ignore")
+    denom = p2.isel(partial=1).drop_vars("partial", errors="ignore")
+    return mean_o, num, denom
+
+
 def _resolve_axis_to_dim(
     obj: Any, axis: Optional[Union[int, str, Iterable[Union[int, str]]]]
 ) -> Optional[Union[str, Iterable[str]]]:
