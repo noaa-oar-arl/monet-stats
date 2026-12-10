@@ -38,6 +38,7 @@ nav:
     - Getting Started: getting-started.md
   - Guides:
     - System Integration: system-integration.md
+    - Scaling with Dask: scaling.md
     - Workflows:
       - Climate Data Analysis: workflows/climate-data-analysis.md
     - Notebooks:

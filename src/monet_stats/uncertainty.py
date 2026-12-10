@@ -2,12 +2,72 @@
 Uncertainty quantification tools for model evaluation (Aero Protocol Compliant).
 """
 
-from typing import Any, Callable, Dict, Union
+import zlib
+from typing import Any, Callable, Dict, Optional, Union
 
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _update_history, ensure_single_chunk
+from .utils_stats import _align_mixed_pair, _update_history, ensure_single_chunk, lazy_quantile
+
+
+def stack_for_block_bootstrap(
+    data: xr.DataArray,
+    keep: tuple[str, ...] = (),
+    *,
+    sample_dim: str = "sample",
+    time_dim: str = "time",
+) -> xr.DataArray:
+    """Flatten sample dimensions into one **time-major** sample axis.
+
+    A block bootstrap resamples *consecutive* observations, which is only
+    meaningful if the flattened order keeps neighbourhoods together in time.
+    Verification arrays are commonly multi-dimensional (``time`` x station x
+    level); flattening in the array's native order can interleave times, so the
+    temporal ordering is established explicitly here: ``time`` is the outermost
+    dimension and the remaining dimensions follow in a stable, name-sorted
+    order so two fields stacked from the same grid align element for element.
+
+    Dimensions listed in ``keep`` are left in place (for example a model axis
+    the caller intends to iterate over).
+
+    Parameters
+    ----------
+    data
+        Array to flatten.
+    keep
+        Dimensions to preserve. Typically a dimension being iterated by the
+        caller rather than a sample axis.
+    sample_dim
+        Name of the resulting flattened dimension.
+    time_dim
+        Name of the temporal dimension, placed outermost.
+
+    Returns
+    -------
+    xarray.DataArray
+        Array with the non-``keep`` dimensions replaced by ``sample_dim``. A
+        purely 1-D temporal array therefore also becomes ``sample_dim``, which is
+        the axis :func:`paired_block_bootstrap` resamples. An array reduced to
+        ``keep`` alone is returned unchanged (nothing left to stack).
+
+    Examples
+    --------
+    >>> stacked = stack_for_block_bootstrap(paired.temperature_model)
+    >>> paired_block_bootstrap(obs, stacked.sel(model="a"), stacked.sel(model="b"))
+
+    Notes
+    -----
+    Fields that share sample dimensions but differ in dimension *order* are
+    brought to the same order, so ``xr.align`` cannot silently mispair them.
+    """
+    others = [dim for dim in data.dims if dim not in keep]
+    if not others:
+        return data
+    ordered = sorted(others, key=lambda dim: (str(dim).lower() != str(time_dim).lower(), str(dim)))
+    if ordered != others:
+        data = data.transpose(*ordered, *[dim for dim in data.dims if dim in keep])
+    return data.stack({sample_dim: ordered})
 
 
 def stack_for_block_bootstrap(
@@ -78,6 +138,7 @@ def block_bootstrap(
     dim: str = "time",
     axis: int = -1,
     confidence_level: float = 0.95,
+    seed: Optional[int] = None,
     **metric_kwargs: Any,
 ) -> Union[Dict[str, float], xr.Dataset]:
     """
@@ -107,6 +168,13 @@ def block_bootstrap(
         Axis along which to bootstrap (numpy only).
     confidence_level : float, optional
         Confidence level for the intervals, by default 0.95.
+    seed : int, optional
+        Seed for reproducible bootstrap resampling. When given, each slice
+        gets a deterministic stream derived from the seed and the slice
+        contents, so results are identical across runs, schedulers, and
+        chunk layouts. When None (default), the global ``np.random``
+        generator is used (legacy behavior; results may vary with
+        scheduling/chunking on parallel backends).
     **metric_kwargs : Any
         Additional keyword arguments passed to the metric function.
 
@@ -115,6 +183,7 @@ def block_bootstrap(
     dict or xarray.Dataset
         Mean, lower bound, and upper bound of the bootstrapped metric.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
 
     def _bootstrap_numpy(o: np.ndarray, m: np.ndarray) -> np.ndarray:
         n = o.shape[axis]
@@ -126,10 +195,23 @@ def block_bootstrap(
         block_indices = [np.arange(i, i + block_size) for i in range(0, n - block_size + 1)]
         n_available_blocks = len(block_indices)
 
+        if seed is not None:
+            # Deterministic per-slice stream: identical slice contents get
+            # identical resamples regardless of chunking or scheduling.
+            entropy = [
+                seed & 0xFFFFFFFF,
+                zlib.crc32(np.ascontiguousarray(o).tobytes()) & 0xFFFFFFFF,
+                zlib.crc32(np.ascontiguousarray(m).tobytes()) & 0xFFFFFFFF,
+            ]
+            rng = np.random.default_rng(np.random.SeedSequence(entropy))
+            choice = rng.choice
+        else:
+            choice = np.random.choice
+
         boot_metrics = []
         for _ in range(n_boot):
             # Sample blocks with replacement
-            idx = np.random.choice(n_available_blocks, n_blocks)
+            idx = choice(n_available_blocks, n_blocks)
             sample_idx = np.concatenate([block_indices[i] for i in idx])
 
             # Slice along the bootstrap axis
@@ -142,14 +224,15 @@ def block_bootstrap(
 
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
-        obs = ensure_single_chunk(obs, dim)
-        mod = ensure_single_chunk(mod, dim)
+        xdim = dim if dim in obs.dims else obs.dims[axis]
+        obs = ensure_single_chunk(obs, xdim)
+        mod = ensure_single_chunk(mod, xdim)
 
         res = xr.apply_ufunc(
             _bootstrap_numpy,
             obs,
             mod,
-            input_core_dims=[[dim], [dim]],
+            input_core_dims=[[xdim], [xdim]],
             output_core_dims=[["bootstrap"]],
             vectorize=True,
             dask="parallelized",
@@ -161,8 +244,10 @@ def block_bootstrap(
         # ensures any NaN bootstrap samples (e.g., from degenerate blocks) are ignored
         alpha = (1 - confidence_level) / 2
         res_mean = res.mean(dim="bootstrap", skipna=True)
-        res_low = res.quantile(alpha, dim="bootstrap", skipna=True).drop_vars("quantile", errors="ignore")
-        res_high = res.quantile(1 - alpha, dim="bootstrap", skipna=True).drop_vars("quantile", errors="ignore")
+        # One quantile pass for both bounds instead of two.
+        qres = lazy_quantile(res, [alpha, 1 - alpha], dim="bootstrap", skipna=True)
+        res_low = qres.sel(quantile=alpha).drop_vars("quantile", errors="ignore")
+        res_high = qres.sel(quantile=1 - alpha).drop_vars("quantile", errors="ignore")
 
         ds = xr.Dataset({"mean": res_mean, "lower": res_low, "upper": res_high})
         return _update_history(ds, f"Block-Bootstrap ({metric_func.__name__}, n={n_boot})")
@@ -217,6 +302,8 @@ def paired_block_bootstrap(
         raise ValueError("target direction requires a finite target")
     if isinstance(min_pairs, bool) or not isinstance(min_pairs, (int, np.integer)) or min_pairs < 2:
         raise ValueError("min_pairs must be an integer of at least 2")
+    _, forecast = _align_mixed_pair(obs, forecast)
+    _, control = _align_mixed_pair(obs, control)
     obs, forecast, control = xr.align(obs, forecast, control, join="inner", copy=False)
     obs, forecast, control = xr.broadcast(obs, forecast, control)
     common = np.isfinite(obs) & np.isfinite(forecast) & np.isfinite(control)

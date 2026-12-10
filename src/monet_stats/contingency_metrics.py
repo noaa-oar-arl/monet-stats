@@ -3,7 +3,7 @@ from typing import Iterable, Optional, Tuple, Union
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _resolve_axis_to_dim, _update_history
+from .utils_stats import _align_mixed_pair, _is_dask_backed, _resolve_axis_to_dim, _update_history
 
 
 def HSS(
@@ -57,6 +57,7 @@ def HSS(
     >>> HSS(obs, mod, minval=0.5)
     -0.3333333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _hss_from_counts(obs, a, b, c, d)
 
@@ -112,6 +113,7 @@ def ETS(
     >>> ETS(obs, mod, minval=0.5)
     -0.2
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _ets_from_counts(obs, a, b, c, d)
 
@@ -166,6 +168,7 @@ def CSI(
     >>> CSI(obs, mod, minval=0.5)
     0.3333333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _csi_from_counts(obs, a, b, c, d)
 
@@ -271,6 +274,7 @@ def POD(
     >>> POD(obs, mod, minval=0.5)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _pod_from_counts(obs, a, b, c, d)
 
@@ -325,6 +329,7 @@ def FAR(
     >>> FAR(obs, mod, minval=0.5)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _far_from_counts(obs, a, b, c, d)
 
@@ -379,6 +384,7 @@ def FBI(
     >>> FBI(obs, mod, minval=0.5)
     1.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _fbi_from_counts(obs, a, b, c, d)
 
@@ -434,6 +440,7 @@ def TSS(
     >>> TSS(obs, mod, minval=0.5)
     0.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     a, b, c, d = _contingency_table(obs, mod, minval, maxval, axis=axis)
     return _tss_from_counts(obs, a, b, c, d)
 
@@ -486,6 +493,66 @@ def BSS_binary(
     >>> BSS_binary(obs, mod, threshold=0.5)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
+    if (
+        isinstance(obs, xr.DataArray)
+        and isinstance(mod, xr.DataArray)
+        and _is_dask_backed(obs)
+        and _is_dask_backed(mod)
+    ):
+        # One-pass partials [n, Σobs_event, Σmod_event, hits] over the paired
+        # notnull mask derive all four table counts.
+        dim = _resolve_axis_to_dim(obs, axis)
+        dims_list = [dim] if isinstance(dim, str) else list(dim)
+        if mod.dims != obs.dims:
+            mod = mod.transpose(*obs.dims)
+        obs_b, mod_b = xr.broadcast(obs, mod)
+        noncore = [d for d in obs_b.dims if d not in dims_list]
+        order = [*noncore, *dims_list]
+        o_t = obs_b.transpose(*order)
+        m_t = mod_b.transpose(*order)
+        n_non = len(noncore)
+        core_axes = tuple(range(n_non, n_non + len(dims_list)))
+        coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+
+        def _bb_p(o_blk, m_blk):
+            o = np.asarray(o_blk, dtype=np.float64)
+            m = np.asarray(m_blk, dtype=np.float64)
+            valid = ~np.isnan(o) & ~np.isnan(m)
+            oe = np.where(valid, (o >= threshold).astype(np.float64), 0.0)
+            me = np.where(valid, (m >= threshold).astype(np.float64), 0.0)
+            return np.stack(
+                [
+                    valid.sum(axis=core_axes, keepdims=True).astype(float),
+                    oe.sum(axis=core_axes, keepdims=True),
+                    me.sum(axis=core_axes, keepdims=True),
+                    (oe * me).sum(axis=core_axes, keepdims=True),
+                ],
+                axis=-1,
+            )
+
+        _out_chunks = tuple(
+            (1,) * len(o_t.chunksizes[d]) if d in dims_list else tuple(o_t.chunksizes[d]) for d in order
+        ) + ((4,),)
+        partials = xr.DataArray(
+            o_t.data.map_blocks(
+                _bb_p,
+                m_t.data,
+                dtype=float,
+                new_axis=[len(order)],
+                chunks=_out_chunks,
+            ),
+            dims=[*order, "partial"],
+            coords={**coords, "partial": np.arange(4)},
+        ).sum(dims_list)
+        n_valid = partials.isel(partial=0).drop_vars("partial", errors="ignore")
+        sum_oe = partials.isel(partial=1).drop_vars("partial", errors="ignore")
+        sum_me = partials.isel(partial=2).drop_vars("partial", errors="ignore")
+        hits = partials.isel(partial=3).drop_vars("partial", errors="ignore")
+        misses = sum_oe - hits
+        false_alarms = sum_me - hits
+        correct_negatives = n_valid - hits - misses - false_alarms
+        return _bss_binary_from_counts(obs, hits, misses, false_alarms, correct_negatives)
     counts = _contingency_table(obs, mod, threshold, axis=axis)
     return _bss_binary_from_counts(obs, *counts)
 
@@ -650,6 +717,7 @@ def _contingency_table(
     >>> print(a.shape)
     (3,)
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
 
@@ -729,6 +797,69 @@ def _contingency_table(
         return a, b, c, d
 
 
+def _threshold_block_scores(obs, mod, thresholds, kind: str, block_size: int = 64):
+    """
+    Contingency scores for many thresholds in bounded-memory blocks.
+
+    A single vectorized table broadcasts to ``len(thresholds) × data``,
+    so per-task memory grows with the sweep size. Computing the table in
+    threshold blocks keeps each task bounded by ``block_size × chunk``;
+    results are concatenated along the threshold dimension.
+    """
+    helpers = {
+        "POD": _pod_from_counts,
+        "FAR": _far_from_counts,
+        "HSS": _hss_from_counts,
+        "CSI": _csi_from_counts,
+        "TSS": _tss_from_counts,
+        "ETS": _ets_from_counts,
+        "FBI": _fbi_from_counts,
+    }
+    if kind not in helpers:
+        raise ValueError(f"Unknown contingency score kind: {kind!r}")
+    obs, mod = _align_mixed_pair(obs, mod)
+    helper = helpers[kind]
+    if len(thresholds) > 0 and not (_is_dask_backed(obs) or _is_dask_backed(mod)):
+        # Sort-based sweep for in-memory inputs: hits are exactly the pairs
+        # with min(obs, mod) >= t, so all counts follow from three sorted
+        # survival functions in O(N log N + T). Dask inputs keep the blocked
+        # lazy path above (sorting would need a single-chunk gather).
+        if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+            obs_a, mod_a = xr.align(obs, mod, join="inner")
+            o_raw, m_raw = obs_a.values, mod_a.values
+        else:
+            o_raw = obs.values if isinstance(obs, xr.DataArray) else np.asarray(obs)
+            m_raw = mod.values if isinstance(mod, xr.DataArray) else np.asarray(mod)
+        o_b, m_b = np.broadcast_arrays(o_raw, m_raw)
+        mask = ~np.isnan(o_b) & ~np.isnan(m_b)
+        o_vals, m_vals = o_b[mask], m_b[mask]
+        n_valid = o_vals.size
+        thr = np.asarray(thresholds)
+        hits = n_valid - np.searchsorted(np.sort(np.minimum(o_vals, m_vals)), thr, side="left")
+        obs_ge = n_valid - np.searchsorted(np.sort(o_vals), thr, side="left")
+        mod_ge = n_valid - np.searchsorted(np.sort(m_vals), thr, side="left")
+        misses = obs_ge - hits
+        false_alarms = mod_ge - hits
+        correct_negatives = n_valid - hits - misses - false_alarms
+        if isinstance(obs, xr.DataArray):
+            coords = {"threshold": thr}
+            a = xr.DataArray(hits, dims="threshold", coords=coords)
+            b = xr.DataArray(misses, dims="threshold", coords=coords)
+            c = xr.DataArray(false_alarms, dims="threshold", coords=coords)
+            d = xr.DataArray(correct_negatives, dims="threshold", coords=coords)
+        else:
+            a, b, c, d = hits, misses, false_alarms, correct_negatives
+        return helper(obs, a, b, c, d)
+    parts = []
+    for start in range(0, len(thresholds), block_size):
+        th = thresholds[start : start + block_size]
+        a, b, c, d = _contingency_table(obs, mod, minval=th)
+        parts.append(helper(obs, a, b, c, d))
+    if isinstance(parts[0], xr.DataArray):
+        return xr.concat(parts, dim="threshold")
+    return np.concatenate([np.atleast_1d(part) for part in parts], axis=0)
+
+
 def HSS_max_threshold(
     obs: Union[np.ndarray, xr.DataArray],
     mod: Union[np.ndarray, xr.DataArray],
@@ -775,14 +906,7 @@ def HSS_max_threshold(
     (2.5, 1.0)
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    denom = (a + c) * (c + d) + (a + b) * (b + d)
-    if isinstance(a, xr.DataArray):
-        hss_values = xr.where(denom > 0, 2 * (a * d - b * c) / denom, np.nan)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            hss_values = np.where(denom > 0, 2 * (a * d - b * c) / denom, np.nan)
+    hss_values = _threshold_block_scores(obs, mod, thresholds, "HSS")
 
     if isinstance(hss_values, xr.DataArray):
         max_idx = hss_values.argmax(dim="threshold")
@@ -835,16 +959,7 @@ def ETS_max_threshold(
         Maximum ETS value achieved.
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    total = a + b + c + d
-    random_hits = ((a + b) * (a + c)) / total
-    denom = a + b + c - random_hits
-    if isinstance(a, xr.DataArray):
-        ets_values = xr.where(denom > 0, (a - random_hits) / denom, np.nan)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ets_values = np.where(denom > 0, (a - random_hits) / denom, np.nan)
+    ets_values = _threshold_block_scores(obs, mod, thresholds, "ETS")
 
     if isinstance(ets_values, xr.DataArray):
         max_idx = ets_values.argmax(dim="threshold")
@@ -904,14 +1019,7 @@ def POD_max_threshold(
     (1.0, 1.0)
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    denom = a + b
-    if isinstance(a, xr.DataArray):
-        pod_values = xr.where(denom > 0, a / denom, np.nan)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            pod_values = np.where(denom > 0, a / denom, np.nan)
+    pod_values = _threshold_block_scores(obs, mod, thresholds, "POD")
 
     if isinstance(pod_values, xr.DataArray):
         max_idx = pod_values.argmax(dim="threshold")
@@ -966,14 +1074,7 @@ def FAR_min_threshold(
     (1.5, 0.0)
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    denom = a + c
-    if isinstance(a, xr.DataArray):
-        far_values = xr.where(denom > 0, c / denom, np.nan)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            far_values = np.where(denom > 0, c / denom, np.nan)
+    far_values = _threshold_block_scores(obs, mod, thresholds, "FAR")
 
     if isinstance(far_values, xr.DataArray):
         min_idx = far_values.argmin(dim="threshold")
@@ -1020,14 +1121,7 @@ def CSI_max_threshold(
         Maximum CSI value achieved.
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    denom = a + b + c
-    if isinstance(a, xr.DataArray):
-        csi_values = xr.where(denom > 0, a / denom, np.nan)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            csi_values = np.where(denom > 0, a / denom, np.nan)
+    csi_values = _threshold_block_scores(obs, mod, thresholds, "CSI")
 
     if isinstance(csi_values, xr.DataArray):
         max_idx = csi_values.argmax(dim="threshold")
@@ -1068,6 +1162,7 @@ def BS(
     numpy.number, numpy.ndarray, or xarray.DataArray
         Brier Score.
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -1113,20 +1208,7 @@ def TSS_max_threshold(
         Maximum TSS value achieved.
     """
     thresholds = np.arange(minval_range, maxval_range, step_size)
-    a, b, c, d = _contingency_table(obs, mod, minval=thresholds)
-
-    pod_denom = a + b
-    pofd_denom = c + d
-
-    if isinstance(a, xr.DataArray):
-        pod = xr.where(pod_denom > 0, a / pod_denom, np.nan)
-        pofd = xr.where(pofd_denom > 0, c / pofd_denom, np.nan)
-        tss_values = pod - pofd
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            pod = np.where(pod_denom > 0, a / pod_denom, np.nan)
-            pofd = np.where(pofd_denom > 0, c / pofd_denom, np.nan)
-            tss_values = pod - pofd
+    tss_values = _threshold_block_scores(obs, mod, thresholds, "TSS")
 
     if isinstance(tss_values, xr.DataArray):
         max_idx = tss_values.argmax(dim="threshold")

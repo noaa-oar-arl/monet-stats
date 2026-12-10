@@ -9,13 +9,14 @@ import xarray as xr
 
 from .error_metrics import MAE, MedAE
 from .utils_stats import (
+    _align_mixed_pair,
     _finite_pairs,
     _nanmask_inputs,
     _resolve_axis_to_dim,
     _update_history,
     circlebias,
     circlebias_m,
-    ensure_single_chunk,
+    lazy_quantile,
 )
 
 __all__ = [
@@ -97,6 +98,7 @@ def NMB(
     >>> NMB(obs, mod)
     10.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         valid = obs.notnull() & mod.notnull()
@@ -161,6 +163,7 @@ def WDNMB_m(
     >>> WDNMB_m(obs, mod)
     -5.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
@@ -207,6 +210,7 @@ def NMB_ABS(
     xarray.DataArray or numpy.ndarray or float
         Normalized mean bias with absolute denominator (percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
@@ -258,27 +262,26 @@ def NMdnB(
     >>> NMdnB(obs, mod)
     10.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
         diff = mod - obs
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        diff = ensure_single_chunk(diff, dim)
-        obs = ensure_single_chunk(obs, dim)
-
         res = (
-            diff.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore")
-            / obs.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore")
+            lazy_quantile(diff, 0.5, dim=dim).drop_vars("quantile", errors="ignore")
+            / lazy_quantile(obs, 0.5, dim=dim).drop_vars("quantile", errors="ignore")
             * 100.0
         )
         return _update_history(res, "Normalized Median Bias (NMdnB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
-        result = np.ma.median(mod_arr - obs_arr, axis=axis) / np.ma.median(obs_arr, axis=axis) * 100.0
+        result = (
+            np.ma.median(np.ma.masked_invalid(mod - obs), axis=axis)
+            / np.ma.median(_nanmask_inputs(obs, mod)[0], axis=axis)
+            * 100.0
+        )
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -310,6 +313,7 @@ def FB(
         Fractional bias (percent).
 
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -386,6 +390,7 @@ def WDME_m(
     >>> WDME_m(obs, mod)
     20.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -433,6 +438,7 @@ def WDME(
     >>> WDME(obs, mod)
     20.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -480,6 +486,7 @@ def WDMdnE(
     >>> WDMdnE(obs, mod)
     10.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -487,10 +494,7 @@ def WDMdnE(
             dim = list(obs.dims)
         cb = abs(circlebias(mod - obs))
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        cb = ensure_single_chunk(cb, dim)
-
-        res = cb.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore")
+        res = lazy_quantile(cb, 0.5, dim=dim).drop_vars("quantile", errors="ignore")
         return _update_history(res, "Wind Direction Median Gross Error (WDMdnE)")
     else:
         obs_arr = np.ma.asanyarray(obs)
@@ -535,6 +539,7 @@ def NME_m(
     >>> NME_m(obs, mod)
     37.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
@@ -588,6 +593,7 @@ def NME_m_ABS(
     >>> NME_m_ABS(obs, mod)
     37.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
@@ -639,6 +645,7 @@ def NME(
     >>> NME(obs, mod)
     37.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
         valid = obs.notnull() & mod.notnull()
@@ -692,6 +699,7 @@ def NMdnE(
     >>> NMdnE(obs, mod)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -699,13 +707,9 @@ def NMdnE(
             dim = list(obs.dims)
         diff_abs = abs(mod - obs)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        diff_abs = ensure_single_chunk(diff_abs, dim)
-        obs = ensure_single_chunk(obs, dim)
-
         res = (
-            diff_abs.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore")
-            / obs.quantile(q=0.5, dim=dim).drop_vars("quantile", errors="ignore")
+            lazy_quantile(diff_abs, 0.5, dim=dim).drop_vars("quantile", errors="ignore")
+            / lazy_quantile(obs, 0.5, dim=dim).drop_vars("quantile", errors="ignore")
             * 100
         )
         return _update_history(res, "Normalized Median Error (NMdnE)")
@@ -744,6 +748,7 @@ def FE(
         Fractional error (percent).
 
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
@@ -791,14 +796,15 @@ def USUTPB(
     >>> USUTPB(obs, mod)
     25.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = ((mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
         return _update_history(res, "Unpaired Space/Unpaired Time Peak Bias (USUTPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = ((np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)) * 100.0
         return res.item() if np.ndim(res) == 0 else res
 
@@ -838,14 +844,15 @@ def USUTPE(
     >>> USUTPE(obs, mod)
     25.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
         return _update_history(res, "Unpaired Space/Unpaired Time Peak Error (USUTPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)
         ) * 100.0
@@ -877,6 +884,7 @@ def MNPB(
     xarray.DataArray or numpy.ndarray or float
         Mean normalized peak bias (percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -885,8 +893,8 @@ def MNPB(
         res = _intermediate.mean(dim=mdim) * 100.0
         return _update_history(res, "Mean Normalized Peak Bias (MNPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = ((np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)).mean(
             axis=axis
         ) * 100.0
@@ -918,6 +926,7 @@ def MdnNPB(
     xarray.DataArray or numpy.ndarray or float
         Median normalized peak bias (percent).
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -926,14 +935,11 @@ def MdnNPB(
         if mdim is None:
             mdim = list(_intermediate.dims)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        _intermediate = ensure_single_chunk(_intermediate, mdim)
-
-        res = _intermediate.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
+        res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Normalized Peak Bias (MdnNPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 ((np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)),
@@ -975,6 +981,7 @@ def MG(
     MG : xarray.DataArray or numpy.ndarray or float
         Geometric Mean Bias. MG = exp(mean(log(mod) - log(obs)))
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     epsilon = 1e-10
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
@@ -988,8 +995,8 @@ def MG(
         res = np.exp(log_ratio.mean(dim=dim))
         return _update_history(res, "Geometric Mean Bias (MG)")
     else:
-        obs = np.asarray(obs)
-        mod = np.asarray(mod)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs, mod = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
         log_ratio = np.log(np.where(mod <= 0, epsilon, mod)) - np.log(np.where(obs <= 0, epsilon, obs))
         if weights is not None:
             res = np.exp(np.ma.average(np.ma.masked_invalid(log_ratio), axis=axis, weights=weights))
@@ -1028,6 +1035,7 @@ def VG(
     VG : xarray.DataArray or numpy.ndarray or float
         Geometric Variance. VG = exp(mean((log(mod) - log(obs))^2))
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     epsilon = 1e-10
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = _finite_pairs(obs, mod)
@@ -1041,8 +1049,8 @@ def VG(
         res = np.exp(log_ratio_sq.mean(dim=dim))
         return _update_history(res, "Geometric Variance (VG)")
     else:
-        obs = np.asarray(obs)
-        mod = np.asarray(mod)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs, mod = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
         log_ratio_sq = (np.log(np.where(mod <= 0, epsilon, mod)) - np.log(np.where(obs <= 0, epsilon, obs))) ** 2
         if weights is not None:
             res = np.exp(np.ma.average(np.ma.masked_invalid(log_ratio_sq), axis=axis, weights=weights))
@@ -1089,6 +1097,7 @@ def MNPE(
     >>> MNPE(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1097,8 +1106,8 @@ def MNPE(
         res = _intermediate.mean(dim=mdim) * 100.0
         return _update_history(res, "Mean Normalized Peak Error (MNPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)
         ).mean(axis=axis) * 100.0
@@ -1145,6 +1154,7 @@ def MdnNPE(
     >>> MdnNPE(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1153,14 +1163,11 @@ def MdnNPE(
         if mdim is None:
             mdim = list(_intermediate.dims)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        _intermediate = ensure_single_chunk(_intermediate, mdim)
-
-        res = _intermediate.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
+        res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Normalized Peak Error (MdnNPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 (
@@ -1212,6 +1219,7 @@ def NMPB(
     >>> NMPB(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1220,8 +1228,8 @@ def NMPB(
         res = (_diff_mean / _obs_mean) * 100.0
         return _update_history(res, "Normalized Mean Peak Bias (NMPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             (np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)).mean(axis=axis)
             / np.ma.max(obs_arr, axis=paxis).mean(axis=axis)
@@ -1267,6 +1275,7 @@ def NMdnPB(
     >>> NMdnPB(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1276,19 +1285,15 @@ def NMdnPB(
         if mdim is None:
             mdim = list(_diff.dims)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        _diff = ensure_single_chunk(_diff, mdim)
-        _obs_max = ensure_single_chunk(_obs_max, mdim)
-
         res = (
-            _diff.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore")
-            / _obs_max.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore")
+            lazy_quantile(_diff, 0.5, dim=mdim).drop_vars("quantile", errors="ignore")
+            / lazy_quantile(_obs_max, 0.5, dim=mdim).drop_vars("quantile", errors="ignore")
             * 100.0
         )
         return _update_history(res, "Normalized Median Peak Bias (NMdnPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis), axis=axis)
             / np.ma.median(np.ma.max(obs_arr, axis=paxis), axis=axis)
@@ -1334,6 +1339,7 @@ def NMPE(
     >>> NMPE(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1344,8 +1350,8 @@ def NMPE(
         res = (_diff_abs_mean / _obs_mean) * 100.0
         return _update_history(res, "Normalized Mean Peak Error (NMPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)).mean(axis=axis)
             / np.ma.max(obs_arr, axis=paxis).mean(axis=axis)
@@ -1391,6 +1397,7 @@ def NMdnPE(
     >>> NMdnPE(obs, mod, paxis=1)
     33.33333333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         pdim = _resolve_axis_to_dim(obs, paxis)
@@ -1400,19 +1407,15 @@ def NMdnPE(
         if mdim is None:
             mdim = list(_diff_abs.dims)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        _diff_abs = ensure_single_chunk(_diff_abs, mdim)
-        _obs_max = ensure_single_chunk(_obs_max, mdim)
-
         res = (
-            _diff_abs.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore")
-            / _obs_max.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore")
+            lazy_quantile(_diff_abs, 0.5, dim=mdim).drop_vars("quantile", errors="ignore")
+            / lazy_quantile(_obs_max, 0.5, dim=mdim).drop_vars("quantile", errors="ignore")
             * 100.0
         )
         return _update_history(res, "Normalized Median Peak Error (NMdnPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)),
@@ -1614,14 +1617,15 @@ def MPE(
     >>> MPE(obs, mod)
     33.33333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)).mean() * 100.0
         return _update_history(res, "Mean Peak Error (MPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)
         ).mean() * 100.0
@@ -1665,20 +1669,18 @@ def MdnPE(
     >>> MdnPE(obs, mod)
     33.333333333
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         _intermediate = abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)
         mdim = list(_intermediate.dims)
 
-        # Aero Protocol: Ensure reduction dimensions are single-chunked for quantile
-        _intermediate = ensure_single_chunk(_intermediate, mdim)
-
-        res = _intermediate.quantile(q=0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
+        res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Peak Error (MdnPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 (
