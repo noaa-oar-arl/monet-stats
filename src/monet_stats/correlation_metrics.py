@@ -69,14 +69,18 @@ def _paired_moments(obs: xr.DataArray, mod: xr.DataArray, dim) -> dict:
     n_core = len(dims)
     core_axes = tuple(range(n_non, n_non + n_core))
     coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
-    out_chunks = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((3,),)
+    out_chunks = tuple((1,) * len(o_t.chunksizes[d]) if d in dims else tuple(o_t.chunksizes[d]) for d in order) + (
+        (3,),
+    )
 
     def _wrap(partials_da):
-        return xr.DataArray(
+        # Partials retain singleton core axes; sum over them aggregates blocks.
+        wrapped = xr.DataArray(
             partials_da,
-            dims=[*noncore, "partial"],
+            dims=[*order, "partial"],
             coords={**coords, "partial": np.arange(3)},
         )
+        return wrapped.sum(dims)
 
     def _p1(o_blk, m_blk):
         o = np.asarray(o_blk, dtype=np.float64)
@@ -84,16 +88,14 @@ def _paired_moments(obs: xr.DataArray, mod: xr.DataArray, dim) -> dict:
         valid = np.isfinite(o) & np.isfinite(m)
         return np.stack(
             [
-                valid.sum(axis=core_axes),
-                np.where(valid, o, 0.0).sum(axis=core_axes),
-                np.where(valid, m, 0.0).sum(axis=core_axes),
+                valid.sum(axis=core_axes, keepdims=True),
+                np.where(valid, o, 0.0).sum(axis=core_axes, keepdims=True),
+                np.where(valid, m, 0.0).sum(axis=core_axes, keepdims=True),
             ],
             axis=-1,
         ).astype(float)
 
-    p1 = _wrap(
-        o_t.data.map_blocks(_p1, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks)
-    )
+    p1 = _wrap(o_t.data.map_blocks(_p1, m_t.data, dtype=float, new_axis=[len(order)], chunks=out_chunks))
     n = p1.isel(partial=0).drop_vars("partial", errors="ignore")
     denom = n.where(n > 0)
     mean_o = (p1.isel(partial=1) / denom).drop_vars("partial", errors="ignore")
@@ -110,7 +112,12 @@ def _paired_moments(obs: xr.DataArray, mod: xr.DataArray, dim) -> dict:
         oc = np.where(valid, o - mo, 0.0)
         mc = np.where(valid, m - mm, 0.0)
         return np.stack(
-            [(oc * oc).sum(axis=core_axes), (mc * mc).sum(axis=core_axes), (oc * mc).sum(axis=core_axes)], axis=-1
+            [
+                (oc * oc).sum(axis=core_axes, keepdims=True),
+                (mc * mc).sum(axis=core_axes, keepdims=True),
+                (oc * mc).sum(axis=core_axes, keepdims=True),
+            ],
+            axis=-1,
         ).astype(float)
 
     # Expand mean arrays to full ndim (singleton core axes) so blockwise
@@ -134,8 +141,7 @@ def _paired_moments(obs: xr.DataArray, mod: xr.DataArray, dim) -> dict:
             mean_o_data,
             mean_m_data,
             dtype=float,
-            drop_axis=core_axes,
-            new_axis=[n_non],
+            new_axis=[len(order)],
             chunks=out_chunks,
         )
     )
@@ -169,21 +175,28 @@ def _triple_sums(a: xr.DataArray, b: xr.DataArray, dim) -> dict:
         ao = np.where(valid, av, 0.0)
         bo = np.where(valid, bv, 0.0)
         return np.stack(
-            [(ao * ao).sum(axis=core_axes), (bo * bo).sum(axis=core_axes), (ao * bo).sum(axis=core_axes)], axis=-1
+            [
+                (ao * ao).sum(axis=core_axes, keepdims=True),
+                (bo * bo).sum(axis=core_axes, keepdims=True),
+                (ao * bo).sum(axis=core_axes, keepdims=True),
+            ],
+            axis=-1,
         ).astype(float)
 
+    _out_chunks = tuple((1,) * len(a_t.chunksizes[d]) if d in dims else tuple(a_t.chunksizes[d]) for d in order) + (
+        (3,),
+    )
     partials = xr.DataArray(
         a_t.data.map_blocks(
             _p3,
             b_t.data,
             dtype=float,
-            drop_axis=core_axes,
-            new_axis=[n_non],
-            chunks=tuple(tuple(a_t.chunksizes[d]) for d in noncore) + ((3,),),
+            new_axis=[len(order)],
+            chunks=_out_chunks,
         ),
-        dims=[*noncore, "partial"],
+        dims=[*order, "partial"],
         coords={**coords, "partial": np.arange(3)},
-    )
+    ).sum(dims)
     return {
         "a2": partials.isel(partial=0).drop_vars("partial", errors="ignore"),
         "b2": partials.isel(partial=1).drop_vars("partial", errors="ignore"),
@@ -633,7 +646,7 @@ def d1(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
         num = abs(obs - mod).sum(dim=dim)
@@ -646,7 +659,7 @@ def d1(
         return _update_history(result, "d1")
     else:
         num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mod))), axis=axis)
-        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        mean_obs = np.ma.mean(_nanmask_inputs(obs, mod)[0], axis=axis, keepdims=True)
         denom = np.ma.sum(
             np.ma.masked_invalid(np.ma.abs(np.subtract(mod, mean_obs)) + np.ma.abs(np.subtract(obs, mean_obs))),
             axis=axis,
@@ -697,7 +710,7 @@ def E1(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
         num = abs(obs - mod).sum(dim=dim)
@@ -709,8 +722,8 @@ def E1(
         return _update_history(result, "E1")
     else:
         num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mod))), axis=axis)
-        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
-        denom = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mean_obs))), axis=axis)
+        mean_obs = np.ma.mean(_nanmask_inputs(obs, mod)[0], axis=axis, keepdims=True)
+        denom = np.ma.sum(np.ma.abs(_nanmask_inputs(obs, mod)[0] - mean_obs), axis=axis)
         with np.errstate(divide="ignore", invalid="ignore"):
             result = 1.0 - (num / denom)
             result = np.where((num == 0) & (denom == 0), 1.0, result)
@@ -766,7 +779,7 @@ def WDIOA_m(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
         obsmean = obs.mean(dim=dim)
@@ -778,7 +791,7 @@ def WDIOA_m(
 
         return _update_history(result, "WDIOA_m")
     else:
-        obsmean = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        obsmean = np.ma.mean(_nanmask_inputs(obs, mod)[0], axis=axis, keepdims=True)
         num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(circlebias_m(np.subtract(obs, mod)))), axis=axis)
         denom = np.ma.sum(
             np.ma.abs(circlebias_m(np.subtract(mod, obsmean))) + np.ma.abs(circlebias_m(np.subtract(obs, obsmean))),
@@ -836,7 +849,7 @@ def WDIOA(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
         num = abs(circlebias(obs - mod)).sum(dim=dim)
@@ -849,7 +862,7 @@ def WDIOA(
         return _update_history(result, "WDIOA")
     else:
         num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(circlebias(np.subtract(obs, mod)))), axis=axis)
-        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        mean_obs = np.ma.mean(_nanmask_inputs(obs, mod)[0], axis=axis, keepdims=True)
         denom = np.ma.sum(
             np.ma.masked_invalid(
                 np.ma.abs(circlebias(np.subtract(mod, mean_obs))) + np.ma.abs(circlebias(np.subtract(obs, mean_obs)))
@@ -949,7 +962,13 @@ def _wdac_kernel(obs: xr.DataArray, mod: xr.DataArray, dim) -> xr.DataArray:
     coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
 
     def _wrap(da, ncomp):
-        return xr.DataArray(da, dims=[*noncore, "partial"], coords={**coords, "partial": np.arange(ncomp)})
+        wrapped = xr.DataArray(da, dims=[*order, "partial"], coords={**coords, "partial": np.arange(ncomp)})
+        return wrapped.sum(dims)
+
+    def _singleton_chunks(da, ncomp):
+        return tuple((1,) * len(da.chunksizes[d]) if d in dims else tuple(da.chunksizes[d]) for d in order) + (
+            (ncomp,),
+        )
 
     def _p1(o_blk, m_blk):
         o = np.asarray(o_blk, dtype=np.float64)
@@ -958,17 +977,16 @@ def _wdac_kernel(obs: xr.DataArray, mod: xr.DataArray, dim) -> xr.DataArray:
         vm = ~np.isnan(m)
         return np.stack(
             [
-                np.where(vo, o, 0.0).sum(axis=core_axes),
-                vo.sum(axis=core_axes),
-                np.where(vm, m, 0.0).sum(axis=core_axes),
-                vm.sum(axis=core_axes),
+                np.where(vo, o, 0.0).sum(axis=core_axes, keepdims=True),
+                vo.sum(axis=core_axes, keepdims=True),
+                np.where(vm, m, 0.0).sum(axis=core_axes, keepdims=True),
+                vm.sum(axis=core_axes, keepdims=True),
             ],
             axis=-1,
         ).astype(float)
 
-    chunks4 = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),)
     p1 = _wrap(
-        o_t.data.map_blocks(_p1, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=chunks4), 4
+        o_t.data.map_blocks(_p1, m_t.data, dtype=float, new_axis=[len(order)], chunks=_singleton_chunks(o_t, 4)), 4
     )
     mean_o = (p1.isel(partial=0) / p1.isel(partial=1).where(p1.isel(partial=1) > 0)).drop_vars(
         "partial", errors="ignore"
@@ -993,14 +1011,14 @@ def _wdac_kernel(obs: xr.DataArray, mod: xr.DataArray, dim) -> xr.DataArray:
         sin_m = np.where(np.isnan(sin_m), 0.0, sin_m)
         return np.stack(
             [
-                (sin_o * sin_m).sum(axis=core_axes),
-                (sin_o * sin_o).sum(axis=core_axes),
-                (sin_m * sin_m).sum(axis=core_axes),
+                (sin_o * sin_m).sum(axis=core_axes, keepdims=True),
+                (sin_o * sin_o).sum(axis=core_axes, keepdims=True),
+                (sin_m * sin_m).sum(axis=core_axes, keepdims=True),
             ],
             axis=-1,
         ).astype(float)
 
-    chunks3 = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((3,),)
+    chunks3 = _singleton_chunks(o_t, 3)
 
     def _expand_mean_w(arr):
         out = arr
@@ -1021,8 +1039,7 @@ def _wdac_kernel(obs: xr.DataArray, mod: xr.DataArray, dim) -> xr.DataArray:
             mean_o_data_w,
             mean_m_data_w,
             dtype=float,
-            drop_axis=core_axes,
-            new_axis=[n_non],
+            new_axis=[len(order)],
             chunks=chunks3,
         ),
         3,

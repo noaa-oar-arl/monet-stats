@@ -83,13 +83,13 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
     """
     Per-chunk histogram counts summed over ``core_dims`` (Dask-backed xarray only).
 
-    Each Dask block contributes a partial histogram; partial histograms are
-    summed lazily over the core dimensions, so tasks stay bounded by the
-    input chunk size instead of gathering the full reduction slice into one
-    chunk. When ``bin_range`` is None, bin edges are the per-slice combined
-    (obs, mod) min/max — computed lazily as small non-core reductions and
-    passed into the block function — preserving the legacy per-slice
-    semantics of the single-chunk ``apply_ufunc`` path.
+    Each Dask block contributes a partial histogram (core axes retained as
+    singleton axes, then summed over the core dimensions), so tasks stay
+    bounded by the input chunk size instead of gathering the full reduction
+    slice into one chunk. When ``bin_range`` is None, bin edges are the
+    per-slice combined (obs, mod) min/max — computed by a fused per-block
+    range pass — preserving the legacy per-slice semantics of the
+    single-chunk ``apply_ufunc`` path.
 
     Returns
     -------
@@ -102,15 +102,95 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
     # Align mod axis order with obs so block permutations match.
     if set(mod.dims) == set(obs.dims) and mod.dims != obs.dims:
         mod = mod.transpose(*obs.dims)
+    obs, mod = xr.broadcast(obs, mod)
 
     noncore = [d for d in obs.dims if d not in core_dims]
     n_noncore = len(noncore)
-    core_axes = [obs.dims.index(d) for d in core_dims]
-    perm = [obs.dims.index(d) for d in noncore] + core_axes
-    noncore_chunks = tuple(tuple(obs.chunksizes[d]) for d in noncore)
-    coords = {d: obs.coords[d] for d in noncore if d in obs.coords}
+    n_core = len(core_dims)
+    order = [*noncore, *core_dims]
+    o_t = obs.transpose(*order)
+    m_t = mod.transpose(*order)
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+    core_axes_t = tuple(range(n_noncore, n_noncore + n_core))
 
-    if bin_range is None:
+    def _singleton_chunks(da):
+        return tuple((1,) * len(da.chunksizes[d]) if d in core_dims else tuple(da.chunksizes[d]) for d in order)
+
+    def _wrap_counts(counts_da, new_dims):
+        cd = dict(coords)
+        for name in new_dims:
+            cd[name] = np.arange(bins)
+        return xr.DataArray(counts_da, dims=[*noncore, *new_dims], coords=cd)
+
+    if bin_range is None and not any(o_t.sizes[d] == 0 for d in core_dims):
+        # Fused range: one per-block partials pass [min_o, max_o, min_m, max_m],
+        # then a single fan-in aggregation over the (tiny) partials.
+        if tuple(m_t.chunksizes[d] for d in order) != tuple(o_t.chunksizes[d] for d in order):
+            m_t = m_t.chunk({d: o_t.chunksizes[d] for d in order})
+
+        def _range_partial(o_blk, m_blk):
+            o = np.asarray(o_blk, dtype=np.float64)
+            m = np.asarray(m_blk, dtype=np.float64)
+            o_rows = o.reshape(-1, int(np.prod(o.shape[n_noncore:], dtype=int)) if o.ndim > n_noncore else 1)
+            m_rows = m.reshape(-1, int(np.prod(m.shape[n_noncore:], dtype=int)) if m.ndim > n_noncore else 1)
+            if o_rows.shape[0] == 0 or o_rows.shape[1] == 0:
+                return np.zeros((*o.shape[:n_noncore], *([1] * n_core), 4))
+            if paired_range:
+                vo = ~np.isnan(o_rows) & ~np.isnan(m_rows)
+                vm = vo
+            else:
+                vo = ~np.isnan(o_rows)
+                vm = ~np.isnan(m_rows)
+            omin = np.where(vo.any(axis=1), np.where(vo, o_rows, np.inf).min(axis=1), np.nan)
+            omax = np.where(vo.any(axis=1), np.where(vo, o_rows, -np.inf).max(axis=1), np.nan)
+            mmin = np.where(vm.any(axis=1), np.where(vm, m_rows, np.inf).min(axis=1), np.nan)
+            mmax = np.where(vm.any(axis=1), np.where(vm, m_rows, -np.inf).max(axis=1), np.nan)
+            partial = np.stack([omin, omax, mmin, mmax], axis=-1)
+            return partial.reshape(*o.shape[:n_noncore], *([1] * n_core), 4)
+
+        range_partials_da = o_t.data.map_blocks(
+            _range_partial,
+            m_t.data,
+            dtype=float,
+            new_axis=[len(order)],
+            chunks=_singleton_chunks(o_t) + ((4,),),
+        )
+        range_partials = xr.DataArray(
+            range_partials_da,
+            dims=[*order, "range"],
+            coords={**coords, "range": np.arange(4)},
+        )
+
+        def _range_agg(blk):
+            arr = np.asarray(blk, dtype=np.float64)
+            if arr.size == 0:
+                return np.zeros((*arr.shape[:n_noncore], 2))
+            import warnings as _warnings
+
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore", category=RuntimeWarning)
+                omin = np.nanmin(arr[..., 0], axis=core_axes_t)
+                omax = np.nanmax(arr[..., 1], axis=core_axes_t)
+                mmin = np.nanmin(arr[..., 2], axis=core_axes_t)
+                mmax = np.nanmax(arr[..., 3], axis=core_axes_t)
+            mn = np.where(omin < mmin, omin, mmin)
+            mx = np.where(omax > mmax, omax, mmax)
+            return np.stack([mn, mx], axis=-1)
+
+        agg_da = range_partials.data.map_blocks(
+            _range_agg,
+            dtype=float,
+            drop_axis=[*core_axes_t, len(order)],
+            new_axis=[n_noncore],
+            chunks=tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((2,),),
+        )
+        agg = xr.DataArray(agg_da, dims=[*noncore, "range"], coords={**coords, "range": np.arange(2)})
+        mn = agg.isel(range=0).drop_vars("range", errors="ignore")
+        mx = agg.isel(range=1).drop_vars("range", errors="ignore")
+        fixed_edges = None
+        width = (mx - mn) / bins
+    elif bin_range is None:
+        # Empty core: preserve legacy reduction error behavior.
         if paired_range:
             _valid = obs.notnull() & mod.notnull()
             o_min, m_min = obs.where(_valid).min(core_dims), mod.where(_valid).min(core_dims)
@@ -135,108 +215,126 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
             fixed_edges = np.linspace(bin_range[0], bin_range[1], bins + 1)
             width = float((bin_range[1] - bin_range[0]) / bins)
 
-    # Edge arrays derived from both inputs carry union chunks; rechunk them
-    # to each input's own non-core chunking so blockwise alignment succeeds
-    # when obs/mod chunk the non-core dimensions differently.
-    mod_noncore_chunks = tuple(tuple(mod.chunksizes[d]) for d in noncore)
+    # Edge arrays expanded to full ndim (transposed order) with singleton
+    # core axes so blockwise alignment matches the data block grid.
     if fixed_edges is None:
 
-        def _edges_for(da):
+        def _edges_for(da_t):
             def _expand(arr):
-                # Expand to full ndim with singleton core axes so blockwise
-                # aligns edge blocks with the data's leading/trailing axes
-                # correctly regardless of core-dim positions.
                 out = arr
-                for pos in sorted(core_axes, reverse=True):
-                    out = np.expand_dims(out, axis=pos)
+                for _ in range(n_core):
+                    out = out[..., None]
                 return out
 
             if not noncore:
                 return (_expand(mn.data), _expand(mx.data))
-            spec = {d: int(da.chunksizes[d][0]) for d in noncore}
+            spec = {d: int(da_t.chunksizes[d][0]) for d in noncore}
             return (_expand(mn.chunk(spec).data), _expand(mx.chunk(spec).data))
 
-        edge_args_obs = _edges_for(obs)
-        edge_args_mod = _edges_for(mod)
+        edge_args_obs = _edges_for(o_t)
+        edge_args_mod = _edges_for(m_t)
     else:
         edge_args_obs = edge_args_mod = ()
 
-    def _wrap(counts_da, new_dims):
-        cd = dict(coords)
-        for name in new_dims:
-            cd[name] = np.arange(bins)
-        return xr.DataArray(counts_da, dims=[*noncore, *new_dims], coords=cd)
+    def _rows_of(blk):
+        arr = np.asarray(blk)
+        if arr.ndim == n_noncore:
+            return arr.reshape(-1, 1), arr.shape
+        return arr.reshape(-1, int(np.prod(arr.shape[n_noncore:], dtype=int))), arr.shape
 
-    drop_axes = core_axes
+    def _finish(partials_da, new_dims):
+        wrapped = xr.DataArray(
+            partials_da,
+            dims=[*order, *new_dims],
+            coords={**coords, **{name: np.arange(bins) for name in new_dims}},
+        )
+        return _wrap_counts(wrapped.sum(core_dims).data, new_dims)
+
     if not joint:
         if fixed_edges is None:
 
             def _hist(blk, mn_blk, mx_blk):
-                rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
+                rows, blk_shape = _rows_of(blk)
                 mnf = np.asarray(mn_blk).reshape(-1)
                 mxf = np.asarray(mx_blk).reshape(-1)
+                nb = blk_shape[:n_noncore]
                 if rows.shape[0] >= _VEC_ROW_THRESHOLD:
                     lo_eff, hi_eff = _effective_edges(mnf, mxf)
-                    return _hist_rows_vec(rows, lo_eff, hi_eff, bins).reshape(*nb, bins)
+                    return _hist_rows_vec(rows, lo_eff, hi_eff, bins).reshape(*nb, *([1] * n_core), bins)
                 out = np.zeros((rows.shape[0], bins))
                 for i, row in enumerate(rows):
                     v = row[~np.isnan(row)]
                     if v.size:
                         out[i] = np.histogram(v, bins=bins, range=(float(mnf[i]), float(mxf[i])))[0]
-                return out.reshape(*nb, bins)
+                return out.reshape(*nb, *([1] * n_core), bins)
 
-            extra = {"new_axis": [n_noncore]}
-            counts_o = obs.data.map_blocks(
-                _hist, *edge_args_obs, dtype=float, drop_axis=drop_axes, chunks=noncore_chunks + ((bins,),), **extra
+            counts_o = _finish(
+                o_t.data.map_blocks(
+                    _hist,
+                    *edge_args_obs,
+                    dtype=float,
+                    new_axis=[len(order)],
+                    chunks=_singleton_chunks(o_t) + ((bins,),),
+                ),
+                ["bin"],
             )
-            counts_m = mod.data.map_blocks(
-                _hist,
-                *edge_args_mod,
-                dtype=float,
-                drop_axis=drop_axes,
-                chunks=mod_noncore_chunks + ((bins,),),
-                **extra,
+            counts_m = _finish(
+                m_t.data.map_blocks(
+                    _hist,
+                    *edge_args_mod,
+                    dtype=float,
+                    new_axis=[len(order)],
+                    chunks=_singleton_chunks(m_t) + ((bins,),),
+                ),
+                ["bin"],
             )
         else:
 
             def _hist_e(blk):
-                rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
+                rows, blk_shape = _rows_of(blk)
+                nb = blk_shape[:n_noncore]
                 if rows.shape[0] >= _VEC_ROW_THRESHOLD:
                     lo = np.full(rows.shape[0], float(fixed_edges[0]))
                     hi = np.full(rows.shape[0], float(fixed_edges[-1]))
-                    return _hist_rows_vec(rows, lo, hi, bins).reshape(*nb, bins)
+                    return _hist_rows_vec(rows, lo, hi, bins).reshape(*nb, *([1] * n_core), bins)
                 out = np.zeros((rows.shape[0], bins))
                 for i, row in enumerate(rows):
                     v = row[~np.isnan(row)]
                     if v.size:
                         out[i] = np.histogram(v, bins=fixed_edges)[0]
-                return out.reshape(*nb, bins)
+                return out.reshape(*nb, *([1] * n_core), bins)
 
-            counts_o = obs.data.map_blocks(
-                _hist_e, dtype=float, new_axis=[n_noncore], drop_axis=drop_axes, chunks=noncore_chunks + ((bins,),)
+            counts_o = _finish(
+                o_t.data.map_blocks(
+                    _hist_e, dtype=float, new_axis=[len(order)], chunks=_singleton_chunks(o_t) + ((bins,),)
+                ),
+                ["bin"],
             )
-            counts_m = mod.data.map_blocks(
-                _hist_e,
-                dtype=float,
-                new_axis=[n_noncore],
-                drop_axis=drop_axes,
-                chunks=mod_noncore_chunks + ((bins,),),
+            counts_m = _finish(
+                m_t.data.map_blocks(
+                    _hist_e, dtype=float, new_axis=[len(order)], chunks=_singleton_chunks(m_t) + ((bins,),)
+                ),
+                ["bin"],
             )
-        return _wrap(counts_o, ["bin"]), _wrap(counts_m, ["bin"]), width
+        return counts_o, counts_m, width
 
     # Joint (2D) histograms for mutual information. Both inputs must share
     # block structure along every axis for blockwise alignment.
-    joint_mod = mod.data.rechunk(tuple(obs.chunksizes[d] for d in obs.dims))
+    if tuple(m_t.chunksizes[d] for d in order) != tuple(o_t.chunksizes[d] for d in order):
+        m_t = m_t.chunk({d: o_t.chunksizes[d] for d in order})
     if fixed_edges is None:
 
         def _hist2(o_blk, m_blk, mn_blk, mx_blk):
-            orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
-            mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
+            orows, blk_shape = _rows_of(o_blk)
+            mrows, _ = _rows_of(m_blk)
             mnf = np.asarray(mn_blk).reshape(-1)
             mxf = np.asarray(mx_blk).reshape(-1)
+            nb = blk_shape[:n_noncore]
             if orows.shape[0] >= _VEC_ROW_THRESHOLD:
                 lo_eff, hi_eff = _effective_edges(mnf, mxf)
-                return _hist2_rows_vec(orows, mrows, lo_eff, hi_eff, lo_eff, hi_eff, bins).reshape(*nb, bins, bins)
+                return _hist2_rows_vec(orows, mrows, lo_eff, hi_eff, lo_eff, hi_eff, bins).reshape(
+                    *nb, *([1] * n_core), bins, bins
+                )
             out = np.zeros((orows.shape[0], bins, bins))
             for i in range(orows.shape[0]):
                 valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
@@ -247,45 +345,46 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
                         bins=bins,
                         range=[[float(mnf[i]), float(mxf[i])], [float(mnf[i]), float(mxf[i])]],
                     )[0]
-            return out.reshape(*nb, bins, bins)
+            return out.reshape(*nb, *([1] * n_core), bins, bins)
 
-        joint_da = obs.data.map_blocks(
+        joint_da = o_t.data.map_blocks(
             _hist2,
-            joint_mod,
+            m_t.data,
             *edge_args_obs,
             dtype=float,
-            new_axis=[n_noncore, n_noncore + 1],
-            drop_axis=drop_axes,
-            chunks=noncore_chunks + ((bins,), (bins,)),
+            new_axis=[len(order), len(order) + 1],
+            chunks=_singleton_chunks(o_t) + ((bins,), (bins,)),
         )
     else:
         edges_o, edges_m = fixed_edges  # type: ignore[misc]
 
         def _hist2_e(o_blk, m_blk):
-            orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
-            mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
+            orows, blk_shape = _rows_of(o_blk)
+            mrows, _ = _rows_of(m_blk)
+            nb = blk_shape[:n_noncore]
             if orows.shape[0] >= _VEC_ROW_THRESHOLD:
                 lo_o = np.full(orows.shape[0], float(edges_o[0]))
                 hi_o = np.full(orows.shape[0], float(edges_o[-1]))
                 lo_m = np.full(orows.shape[0], float(edges_m[0]))
                 hi_m = np.full(orows.shape[0], float(edges_m[-1]))
-                return _hist2_rows_vec(orows, mrows, lo_o, hi_o, lo_m, hi_m, bins).reshape(*nb, bins, bins)
+                return _hist2_rows_vec(orows, mrows, lo_o, hi_o, lo_m, hi_m, bins).reshape(
+                    *nb, *([1] * n_core), bins, bins
+                )
             out = np.zeros((orows.shape[0], bins, bins))
             for i in range(orows.shape[0]):
                 valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
                 if valid.any():
                     out[i] = np.histogram2d(orows[i][valid], mrows[i][valid], bins=[edges_o, edges_m])[0]
-            return out.reshape(*nb, bins, bins)
+            return out.reshape(*nb, *([1] * n_core), bins, bins)
 
-        joint_da = obs.data.map_blocks(
+        joint_da = o_t.data.map_blocks(
             _hist2_e,
-            joint_mod,
+            m_t.data,
             dtype=float,
-            new_axis=[n_noncore, n_noncore + 1],
-            drop_axis=drop_axes,
-            chunks=noncore_chunks + ((bins,), (bins,)),
+            new_axis=[len(order), len(order) + 1],
+            chunks=_singleton_chunks(o_t) + ((bins,), (bins,)),
         )
-    return (_wrap(joint_da, ["bin_obs", "bin_mod"]),)
+    return (_finish(joint_da, ["bin_obs", "bin_mod"]),)
 
 
 def _density(counts, width, bins: int):

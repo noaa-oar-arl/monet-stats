@@ -523,26 +523,28 @@ def BSS_binary(
             me = np.where(valid, (m >= threshold).astype(np.float64), 0.0)
             return np.stack(
                 [
-                    valid.sum(axis=core_axes).astype(float),
-                    oe.sum(axis=core_axes),
-                    me.sum(axis=core_axes),
-                    (oe * me).sum(axis=core_axes),
+                    valid.sum(axis=core_axes, keepdims=True).astype(float),
+                    oe.sum(axis=core_axes, keepdims=True),
+                    me.sum(axis=core_axes, keepdims=True),
+                    (oe * me).sum(axis=core_axes, keepdims=True),
                 ],
                 axis=-1,
             )
 
+        _out_chunks = tuple(
+            (1,) * len(o_t.chunksizes[d]) if d in dims_list else tuple(o_t.chunksizes[d]) for d in order
+        ) + ((4,),)
         partials = xr.DataArray(
             o_t.data.map_blocks(
                 _bb_p,
                 m_t.data,
                 dtype=float,
-                drop_axis=core_axes,
-                new_axis=[n_non],
-                chunks=tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),),
+                new_axis=[len(order)],
+                chunks=_out_chunks,
             ),
-            dims=[*noncore, "partial"],
+            dims=[*order, "partial"],
             coords={**coords, "partial": np.arange(4)},
-        )
+        ).sum(dims_list)
         n_valid = partials.isel(partial=0).drop_vars("partial", errors="ignore")
         sum_oe = partials.isel(partial=1).drop_vars("partial", errors="ignore")
         sum_me = partials.isel(partial=2).drop_vars("partial", errors="ignore")

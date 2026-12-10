@@ -389,7 +389,9 @@ def BSS(
             n_non = len(noncore)
             core_axes = tuple(range(n_non, n_non + len(dims_list)))
             coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
-            out_chunks = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),)
+            out_chunks = tuple(
+                (1,) * len(o_t.chunksizes[d]) if d in dims_list else tuple(o_t.chunksizes[d]) for d in order
+            ) + ((4,),)
 
             def _bss_p(o_blk, p_blk, r_blk=None):
                 o = np.asarray(o_blk, dtype=np.float64)
@@ -401,13 +403,13 @@ def BSS(
                 e = np.where(valid, (o >= threshold).astype(np.float64), 0.0)
                 pe = np.where(valid, p - e, 0.0)
                 parts = [
-                    valid.sum(axis=core_axes).astype(float),
-                    e.sum(axis=core_axes),
-                    (pe * pe).sum(axis=core_axes),
+                    valid.sum(axis=core_axes, keepdims=True).astype(float),
+                    e.sum(axis=core_axes, keepdims=True),
+                    (pe * pe).sum(axis=core_axes, keepdims=True),
                 ]
                 if r_blk is not None:
                     re = np.where(valid, np.asarray(r_blk, dtype=np.float64) - e, 0.0)
-                    parts.append((re * re).sum(axis=core_axes))
+                    parts.append((re * re).sum(axis=core_axes, keepdims=True))
                 else:
                     parts.append(np.zeros_like(parts[0]))
                 return np.stack(parts, axis=-1)
@@ -416,13 +418,15 @@ def BSS(
                 r_t = ref_array.transpose(*order)
                 r_data = r_t.data.rechunk(tuple(o_t.chunksizes[d] for d in order))
                 partials_da = o_t.data.map_blocks(
-                    _bss_p, m_t.data, r_data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks
+                    _bss_p, m_t.data, r_data, dtype=float, new_axis=[len(order)], chunks=out_chunks
                 )
             else:
                 partials_da = o_t.data.map_blocks(
-                    _bss_p, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks
+                    _bss_p, m_t.data, dtype=float, new_axis=[len(order)], chunks=out_chunks
                 )
-            partials = xr.DataArray(partials_da, dims=[*noncore, "partial"], coords={**coords, "partial": np.arange(4)})
+            partials = xr.DataArray(
+                partials_da, dims=[*order, "partial"], coords={**coords, "partial": np.arange(4)}
+            ).sum(dims_list)
             n_valid = partials.isel(partial=0).drop_vars("partial", errors="ignore")
             sum_e = partials.isel(partial=1).drop_vars("partial", errors="ignore")
             bs_sum = partials.isel(partial=2).drop_vars("partial", errors="ignore")
@@ -805,19 +809,24 @@ def reliability_diagram(
             # three reduction trees per bin. Binning/validity semantics match
             # the loop below: only finite obs with probabilities in [0, 1]
             # count; bin i is [edge_i, edge_{i+1}) with the last bin closed.
-            from .distribution_metrics import _block_rows
-
             if mod_prob.dims != obs.dims and set(mod_prob.dims) == set(obs.dims):
                 mod_prob = mod_prob.transpose(*obs.dims)
             core_dims = [reduction_dim] if isinstance(reduction_dim, str) else list(reduction_dim)
             noncore = [d for d in obs.dims if d not in core_dims]
             n_noncore = len(noncore)
-            perm = [obs.dims.index(d) for d in noncore] + [obs.dims.index(d) for d in core_dims]
-            mod_aligned = mod_prob.data.rechunk(tuple(obs.chunksizes[d] for d in obs.dims))
+            n_core = len(core_dims)
+            order = [*noncore, *core_dims]
+            o_t = obs.transpose(*order)
+            m_t = mod_prob.transpose(*order)
+            mod_aligned = m_t.data.rechunk(tuple(o_t.chunksizes[d] for d in order))
 
             def _rel_blk(o_blk, p_blk):
-                orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
-                prows, _ = _block_rows(np.asarray(p_blk), perm, n_noncore)
+                o_arr = np.asarray(o_blk)
+                p_arr = np.asarray(p_blk)
+                _core_size = int(np.prod(o_arr.shape[n_noncore:], dtype=int)) if o_arr.ndim > n_noncore else 1
+                orows = o_arr.reshape(-1, _core_size)
+                prows = p_arr.reshape(-1, _core_size)
+                nb = o_arr.shape[:n_noncore]
                 n_rows = orows.shape[0]
                 if n_rows >= 256:
                     # Flat vectorized bincounts (validity masked before idx).
@@ -836,7 +845,7 @@ def reliability_diagram(
                         weights=(orows[valid] >= threshold).astype(float),
                         minlength=n_rows * n_bins,
                     ).reshape(n_rows, n_bins)
-                    return out.reshape(*nb, 3, n_bins)
+                    return out.reshape(*nb, *([1] * n_core), 3, n_bins)
                 out = np.zeros((n_rows, 3, n_bins))
                 for i in range(n_rows):
                     o_row, p_row = orows[i], prows[i]
@@ -849,22 +858,24 @@ def reliability_diagram(
                     out[i, 2] = np.bincount(
                         idx, weights=np.where(valid, (o_row >= threshold).astype(float), 0.0), minlength=n_bins
                     )
-                return out.reshape(*nb, 3, n_bins)
+                return out.reshape(*nb, *([1] * n_core), 3, n_bins)
 
-            partials_da = obs.data.map_blocks(
+            _singleton = tuple(
+                (1,) * len(o_t.chunksizes[d]) if d in core_dims else tuple(o_t.chunksizes[d]) for d in order
+            )
+            partials_da = o_t.data.map_blocks(
                 _rel_blk,
                 mod_aligned,
                 dtype=float,
-                new_axis=[n_noncore, n_noncore + 1],
-                drop_axis=[obs.dims.index(d) for d in core_dims],
-                chunks=tuple(tuple(obs.chunksizes[d]) for d in noncore) + ((3,), (n_bins,)),
+                new_axis=[len(order), len(order) + 1],
+                chunks=_singleton + ((3,), (n_bins,)),
             )
-            pcoords = {d: obs.coords[d] for d in noncore if d in obs.coords}
+            pcoords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
             partials = xr.DataArray(
                 partials_da,
-                dims=[*noncore, "component", "bin"],
+                dims=[*order, "component", "bin"],
                 coords={**pcoords, "bin": np.arange(n_bins), "component": np.arange(3)},
-            )
+            ).sum(core_dims)
             count = partials.isel(component=0)
             denominator = count.where(count > 0)
             bins = xr.IndexVariable("bin", np.arange(n_bins))

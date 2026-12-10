@@ -502,6 +502,12 @@ def percentile(
         res = lazy_quantile(data, np.asanyarray(q) / 100.0, dim=dim, **kwargs)
         return _update_history(res, f"Percentile (q={q})")
 
+    if hasattr(data, "chunks"):
+        raw = xr.DataArray(data, dims=[f"dim_{i}" for i in range(np.ndim(data))])
+        raw_dim = raw.dims[axis] if axis is not None else (dim if dim in raw.dims else raw.dims[0])
+        res = lazy_quantile(raw, np.asanyarray(q) / 100.0, dim=raw_dim, **kwargs)
+        return _update_history(res, f"Percentile (q={q})")
+
     return np.percentile(data, q, axis=axis, **kwargs)
 
 
@@ -991,28 +997,31 @@ def _rectilinear_bounds(data, coordinate, *, longitude):
         bounds = data[name]
         cell_dim = coordinate.dims[0]
         (vertex_dim,) = (dim for dim in bounds.dims if dim != cell_dim)
-        radians = np.deg2rad(np.asarray(bounds.transpose(cell_dim, vertex_dim)))
+        radians = np.deg2rad(bounds.transpose(cell_dim, vertex_dim).data)
         if radians.shape[1] != 2:
             raise ValueError("Rectilinear cell bounds must have two vertices.")
         if longitude:
             delta = radians[:, 1] - radians[:, 0]
             crosses_seam = (np.abs(delta) > np.pi) & ~np.isclose(np.abs(delta), 2 * np.pi)
-            radians = np.column_stack(
+            radians = np.stack(
                 (
                     radians[:, 0],
                     np.where(crosses_seam, radians[:, 0] + (delta + np.pi) % (2 * np.pi) - np.pi, radians[:, 1]),
-                )
+                ),
+                axis=-1,
             )
         return radians
 
-    centers = np.deg2rad(np.asarray(coordinate))
+    centers = np.deg2rad(coordinate.data)
     if centers.size < 2:
         raise ValueError("Coordinates with a single cell require bounds or native cell areas.")
     if longitude:
-        centers = np.unwrap(centers)
+        _diffs = np.diff(centers)
+        _wrapped = (_diffs + np.pi) % (2 * np.pi) - np.pi
+        centers = np.concatenate([centers[:1], centers[:1] + np.cumsum(_wrapped)])
     midpoints = (centers[1:] + centers[:-1]) * 0.5
     edges = np.concatenate(([2 * centers[0] - midpoints[0]], midpoints, [2 * centers[-1] - midpoints[-1]]))
-    return np.column_stack((edges[:-1], edges[1:]))
+    return np.stack((edges[:-1], edges[1:]), axis=-1)
 
 
 def _gradient_unit(f: xr.DataArray, dim: str) -> xr.DataArray:
@@ -1046,14 +1055,27 @@ def _gradient_unit(f: xr.DataArray, dim: str) -> xr.DataArray:
 
 
 def _unwrap_lazy(a: xr.DataArray, dim: str) -> xr.DataArray:
-    """Lazy ``np.unwrap`` along ``dim`` (radians), preserving laziness."""
+    """Lazy ``np.unwrap`` along ``dim`` (radians), preserving laziness.
+
+    Operates on raw data arrays: xarray-level arithmetic would align on
+    auxiliary coordinates and can force their computation.
+    """
     if int(a.sizes[dim]) < 2:
         return a
-    first = a.isel({dim: 0})
-    diffs = a.diff(dim)
+    ax = a.get_axis_num(dim)
+    data = a.data
+
+    def _slc(sl):
+        idx = [slice(None)] * data.ndim
+        idx[ax] = sl
+        return tuple(idx)
+
+    first = data[_slc(slice(0, 1))]
+    diffs = data[_slc(slice(1, None))] - data[_slc(slice(0, -1))]
     wrapped = (diffs + np.pi) % (2 * np.pi) - np.pi
-    rest = first + wrapped.cumsum(dim)
-    return xr.concat([first.expand_dims(dim), rest], dim=dim)
+    rest = first + np.cumsum(wrapped, axis=ax)
+    out = np.concatenate([first, rest], axis=ax)
+    return xr.DataArray(out, coords=a.coords, dims=a.dims, attrs=a.attrs)
 
 
 def calculate_grid_area(

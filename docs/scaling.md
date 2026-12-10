@@ -39,8 +39,9 @@ reduction axis works and task size stays bounded by the input chunk size:
   normalization) — xarray's multi-chunk quantile on modern backends (older
   backends fall back to a single chunk, with the warning below). Output loop
   dimensions keep the input chunking.
-- Correlation/regression (`pearsonr`, `RMSEs`, `RMSEu`, …) — sums of
-  `x`, `y`, `x²`, `y²`, `xy` per chunk.
+- Correlation/regression (`pearsonr`, `R2`, `KGE`, `taylor_skill`, `CCC`,
+  `AC`, `RMSEs`, `RMSEu`, …) — paired moment partials per chunk (counts and
+  sums in pass 1, centered sums of squares/cross-products in pass 2).
 - Contingency metrics (`HSS`, `ETS`, …) — per-chunk contingency counts.
 - Histogram-based distribution metrics (`KLDivergence`,
   `JensenShannonDivergence`, `MutualInformation`) — per-chunk histograms

@@ -264,7 +264,7 @@ def NMdnB(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
-        obs, mod = xr.align(obs, mod, join="inner")
+        obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
         if dim is None:
             dim = list(obs.dims)
@@ -279,7 +279,7 @@ def NMdnB(
     else:
         result = (
             np.ma.median(np.ma.masked_invalid(mod - obs), axis=axis)
-            / np.ma.median(np.ma.masked_invalid(obs), axis=axis)
+            / np.ma.median(_nanmask_inputs(obs, mod)[0], axis=axis)
             * 100.0
         )
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
@@ -803,8 +803,8 @@ def USUTPB(
         res = ((mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
         return _update_history(res, "Unpaired Space/Unpaired Time Peak Bias (USUTPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = ((np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)) * 100.0
         return res.item() if np.ndim(res) == 0 else res
 
@@ -851,8 +851,8 @@ def USUTPE(
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
         return _update_history(res, "Unpaired Space/Unpaired Time Peak Error (USUTPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)
         ) * 100.0
@@ -893,8 +893,8 @@ def MNPB(
         res = _intermediate.mean(dim=mdim) * 100.0
         return _update_history(res, "Mean Normalized Peak Bias (MNPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = ((np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)).mean(
             axis=axis
         ) * 100.0
@@ -938,8 +938,8 @@ def MdnNPB(
         res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Normalized Peak Bias (MdnNPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 ((np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)),
@@ -995,8 +995,8 @@ def MG(
         res = np.exp(log_ratio.mean(dim=dim))
         return _update_history(res, "Geometric Mean Bias (MG)")
     else:
-        obs = np.asarray(obs)
-        mod = np.asarray(mod)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs, mod = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
         log_ratio = np.log(np.where(mod <= 0, epsilon, mod)) - np.log(np.where(obs <= 0, epsilon, obs))
         if weights is not None:
             res = np.exp(np.ma.average(np.ma.masked_invalid(log_ratio), axis=axis, weights=weights))
@@ -1049,8 +1049,8 @@ def VG(
         res = np.exp(log_ratio_sq.mean(dim=dim))
         return _update_history(res, "Geometric Variance (VG)")
     else:
-        obs = np.asarray(obs)
-        mod = np.asarray(mod)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs, mod = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
         log_ratio_sq = (np.log(np.where(mod <= 0, epsilon, mod)) - np.log(np.where(obs <= 0, epsilon, obs))) ** 2
         if weights is not None:
             res = np.exp(np.ma.average(np.ma.masked_invalid(log_ratio_sq), axis=axis, weights=weights))
@@ -1106,8 +1106,8 @@ def MNPE(
         res = _intermediate.mean(dim=mdim) * 100.0
         return _update_history(res, "Mean Normalized Peak Error (MNPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)) / np.ma.max(obs_arr, axis=paxis)
         ).mean(axis=axis) * 100.0
@@ -1166,8 +1166,8 @@ def MdnNPE(
         res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Normalized Peak Error (MdnNPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 (
@@ -1228,8 +1228,8 @@ def NMPB(
         res = (_diff_mean / _obs_mean) * 100.0
         return _update_history(res, "Normalized Mean Peak Bias (NMPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             (np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)).mean(axis=axis)
             / np.ma.max(obs_arr, axis=paxis).mean(axis=axis)
@@ -1292,8 +1292,8 @@ def NMdnPB(
         )
         return _update_history(res, "Normalized Median Peak Bias (NMdnPB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis), axis=axis)
             / np.ma.median(np.ma.max(obs_arr, axis=paxis), axis=axis)
@@ -1350,8 +1350,8 @@ def NMPE(
         res = (_diff_abs_mean / _obs_mean) * 100.0
         return _update_history(res, "Normalized Mean Peak Error (NMPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)).mean(axis=axis)
             / np.ma.max(obs_arr, axis=paxis).mean(axis=axis)
@@ -1414,8 +1414,8 @@ def NMdnPE(
         )
         return _update_history(res, "Normalized Median Peak Error (NMdnPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 np.ma.abs(np.ma.max(mod_arr, axis=paxis) - np.ma.max(obs_arr, axis=paxis)),
@@ -1679,8 +1679,8 @@ def MdnPE(
         res = lazy_quantile(_intermediate, 0.5, dim=mdim).drop_vars("quantile", errors="ignore") * 100.0
         return _update_history(res, "Median Peak Error (MdnPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         result = (
             np.ma.median(
                 (
