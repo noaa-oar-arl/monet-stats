@@ -436,18 +436,72 @@ def _vectorized_regression_stats(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
-        # Use native Xarray for lazy-friendliness (Aero Protocol)
-        mask = obs.notnull() & mod.notnull()
-        xv = obs.where(mask, 0.0)
-        yv = mod.where(mask, 0.0)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            # One-pass fused partials [n, Σx, Σy, Σxx, Σxy(, Σyy)] replace
+            # five separate reduction trees over the same inputs. Validity
+            # is pairwise notnull, matching the eager path below.
+            dims = [dim] if isinstance(dim, str) else list(dim)
+            noncore = [d for d in obs.dims if d not in dims]
+            if mod.dims != obs.dims:
+                mod = mod.transpose(*obs.dims)
+            order = [*noncore, *dims]
+            o_t = obs.transpose(*order)
+            m_t = mod.transpose(*order)
+            n_non = len(noncore)
+            core_axes = tuple(range(n_non, n_non + len(dims)))
+            coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+            n_part = 6 if mode == "RMSEu" else 5
 
-        n = mask.sum(dim=dim)
-        s_x = xv.sum(dim=dim)
-        s_y = yv.sum(dim=dim)
-        s_xx = (xv * xv).sum(dim=dim)
-        s_xy = (xv * yv).sum(dim=dim)
-        if mode == "RMSEu":
-            s_yy = (yv * yv).sum(dim=dim)
+            def _reg_p(o_blk, m_blk):
+                o = np.asarray(o_blk, dtype=np.float64)
+                m = np.asarray(m_blk, dtype=np.float64)
+                valid = ~np.isnan(o) & ~np.isnan(m)
+                ov = np.where(valid, o, 0.0)
+                mv = np.where(valid, m, 0.0)
+                parts = [
+                    valid.sum(axis=core_axes, keepdims=True).astype(float),
+                    ov.sum(axis=core_axes, keepdims=True),
+                    mv.sum(axis=core_axes, keepdims=True),
+                    (ov * ov).sum(axis=core_axes, keepdims=True),
+                    (ov * mv).sum(axis=core_axes, keepdims=True),
+                ]
+                if mode == "RMSEu":
+                    parts.append((mv * mv).sum(axis=core_axes, keepdims=True))
+                return np.stack(parts, axis=-1).astype(float)
+
+            _out_chunks = tuple(
+                (1,) * len(o_t.chunksizes[d]) if d in dims else tuple(o_t.chunksizes[d]) for d in order
+            ) + ((n_part,),)
+            partials = xr.DataArray(
+                o_t.data.map_blocks(
+                    _reg_p,
+                    m_t.data,
+                    dtype=float,
+                    new_axis=[len(order)],
+                    chunks=_out_chunks,
+                ),
+                dims=[*order, "partial"],
+                coords={**coords, "partial": np.arange(n_part)},
+            ).sum(dims)
+
+            def _part(i):
+                return partials.isel(partial=i).drop_vars("partial", errors="ignore")
+
+            n, s_x, s_y, s_xx, s_xy = _part(0), _part(1), _part(2), _part(3), _part(4)
+            s_yy = _part(5) if mode == "RMSEu" else None
+        else:
+            # Use native Xarray for lazy-friendliness (Aero Protocol)
+            mask = obs.notnull() & mod.notnull()
+            xv = obs.where(mask, 0.0)
+            yv = mod.where(mask, 0.0)
+
+            n = mask.sum(dim=dim)
+            s_x = xv.sum(dim=dim)
+            s_y = yv.sum(dim=dim)
+            s_xx = (xv * xv).sum(dim=dim)
+            s_xy = (xv * yv).sum(dim=dim)
+            if mode == "RMSEu":
+                s_yy = (yv * yv).sum(dim=dim)
 
         with np.errstate(divide="ignore", invalid="ignore"):
             ss_xx = s_xx - (s_x**2) / n
