@@ -341,34 +341,58 @@ def _align_mixed_pair(obs: Any, mod: Any) -> Tuple[Any, Any]:
     No-op for Dataset partners.
     """
     try:
-        if isinstance(obs, xr.DataArray) and not isinstance(mod, (xr.DataArray, xr.Dataset)):
+        obs_is_da = isinstance(obs, xr.DataArray)
+        mod_is_da = isinstance(mod, xr.DataArray)
+        obs_is_ds = isinstance(obs, xr.Dataset)
+        mod_is_ds = isinstance(mod, xr.Dataset)
+        if obs_is_da and not mod_is_da and not mod_is_ds:
             nd = _partner_ndim(mod)
-            if nd <= obs.ndim:
+            if nd < obs.ndim:
                 dims = list(obs.dims[obs.ndim - nd :]) if nd else []
                 mod = _wrap_partner(mod, dims, obs.coords)
-        elif isinstance(mod, xr.DataArray) and not isinstance(obs, (xr.DataArray, xr.Dataset)):
+            elif nd == obs.ndim:
+                if getattr(mod, "shape", None) != obs.shape:
+                    try:
+                        mod = np.broadcast_to(mod, obs.shape)
+                    except Exception:
+                        pass
+                mod = _wrap_partner(mod, list(obs.dims), obs.coords)
+            else:
+                lead = [f"dim_{i}" for i in range(nd - obs.ndim)]
+                mod = _wrap_partner(mod, lead + list(obs.dims), obs.coords)
+        elif mod_is_da and not obs_is_da and not obs_is_ds:
             nd = _partner_ndim(obs)
-            if nd <= mod.ndim:
+            if nd < mod.ndim:
                 dims = list(mod.dims[mod.ndim - nd :]) if nd else []
                 obs = _wrap_partner(obs, dims, mod.coords)
+            elif nd == mod.ndim:
+                if getattr(obs, "shape", None) != mod.shape:
+                    try:
+                        obs = np.broadcast_to(obs, mod.shape)
+                    except Exception:
+                        pass
+                obs = _wrap_partner(obs, list(mod.dims), mod.coords)
             else:
                 lead = [f"dim_{i}" for i in range(nd - mod.ndim)]
                 obs = _wrap_partner(obs, lead + list(mod.dims), mod.coords)
-        elif (
-            hasattr(obs, "chunks")
-            and hasattr(mod, "chunks")
-            and not isinstance(obs, (xr.DataArray, xr.Dataset))
-            and not isinstance(mod, (xr.DataArray, xr.Dataset))
-        ):
-            ond, mnd = _partner_ndim(obs), _partner_ndim(mod)
-            if ond >= mnd:
-                dims = [f"dim_{i}" for i in range(ond)]
-                obs = _wrap_partner(obs, dims, {})
-                mod = _wrap_partner(mod, dims[ond - mnd :], {})
-            else:
-                dims = [f"dim_{i}" for i in range(mnd)]
-                mod = _wrap_partner(mod, dims, {})
-                obs = _wrap_partner(obs, dims[mnd - ond :], {})
+        elif not obs_is_da and not mod_is_da and not obs_is_ds and not mod_is_ds:
+            obs_raw = hasattr(obs, "chunks")
+            mod_raw = hasattr(mod, "chunks")
+            if obs_raw or mod_raw:
+                ond, mnd = _partner_ndim(obs), _partner_ndim(mod)
+                nd_max = max(ond, mnd)
+                dims = [f"dim_{i}" for i in range(nd_max)]
+                try:
+                    target_shape = np.broadcast_shapes(np.shape(obs), np.shape(mod))
+                except Exception:
+                    target_shape = None
+                if target_shape is not None:
+                    if ond == nd_max and getattr(obs, "shape", None) != target_shape:
+                        obs = np.broadcast_to(obs, target_shape)
+                    if mnd == nd_max and getattr(mod, "shape", None) != target_shape:
+                        mod = np.broadcast_to(mod, target_shape)
+                obs = _wrap_partner(obs, dims[nd_max - ond :], {})
+                mod = _wrap_partner(mod, dims[nd_max - mnd :], {})
     except Exception:
         pass
 
@@ -872,7 +896,7 @@ def _prepare_weights(weights, template, *, join="exact"):
     if not isinstance(weights, xr.DataArray):
         from itertools import combinations
 
-        values = np.asarray(weights)
+        values = weights if hasattr(weights, "chunks") else np.asarray(weights)
         matches = [
             dims
             for dims in combinations(template.dims, values.ndim)

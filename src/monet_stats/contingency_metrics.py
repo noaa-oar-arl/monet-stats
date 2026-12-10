@@ -3,7 +3,7 @@ from typing import Iterable, Optional, Tuple, Union
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _align_mixed_pair, _resolve_axis_to_dim, _update_history
+from .utils_stats import _align_mixed_pair, _is_dask_backed, _resolve_axis_to_dim, _update_history
 
 
 def HSS(
@@ -493,6 +493,64 @@ def BSS_binary(
     >>> BSS_binary(obs, mod, threshold=0.5)
     0.5
     """
+    obs, mod = _align_mixed_pair(obs, mod)
+    if (
+        isinstance(obs, xr.DataArray)
+        and isinstance(mod, xr.DataArray)
+        and _is_dask_backed(obs)
+        and _is_dask_backed(mod)
+    ):
+        # One-pass partials [n, Σobs_event, Σmod_event, hits] over the paired
+        # notnull mask derive all four table counts.
+        dim = _resolve_axis_to_dim(obs, axis)
+        dims_list = [dim] if isinstance(dim, str) else list(dim)
+        if mod.dims != obs.dims:
+            mod = mod.transpose(*obs.dims)
+        obs_b, mod_b = xr.broadcast(obs, mod)
+        noncore = [d for d in obs_b.dims if d not in dims_list]
+        order = [*noncore, *dims_list]
+        o_t = obs_b.transpose(*order)
+        m_t = mod_b.transpose(*order)
+        n_non = len(noncore)
+        core_axes = tuple(range(n_non, n_non + len(dims_list)))
+        coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+
+        def _bb_p(o_blk, m_blk):
+            o = np.asarray(o_blk, dtype=np.float64)
+            m = np.asarray(m_blk, dtype=np.float64)
+            valid = ~np.isnan(o) & ~np.isnan(m)
+            oe = np.where(valid, (o >= threshold).astype(np.float64), 0.0)
+            me = np.where(valid, (m >= threshold).astype(np.float64), 0.0)
+            return np.stack(
+                [
+                    valid.sum(axis=core_axes).astype(float),
+                    oe.sum(axis=core_axes),
+                    me.sum(axis=core_axes),
+                    (oe * me).sum(axis=core_axes),
+                ],
+                axis=-1,
+            )
+
+        partials = xr.DataArray(
+            o_t.data.map_blocks(
+                _bb_p,
+                m_t.data,
+                dtype=float,
+                drop_axis=core_axes,
+                new_axis=[n_non],
+                chunks=tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),),
+            ),
+            dims=[*noncore, "partial"],
+            coords={**coords, "partial": np.arange(4)},
+        )
+        n_valid = partials.isel(partial=0).drop_vars("partial", errors="ignore")
+        sum_oe = partials.isel(partial=1).drop_vars("partial", errors="ignore")
+        sum_me = partials.isel(partial=2).drop_vars("partial", errors="ignore")
+        hits = partials.isel(partial=3).drop_vars("partial", errors="ignore")
+        misses = sum_oe - hits
+        false_alarms = sum_me - hits
+        correct_negatives = n_valid - hits - misses - false_alarms
+        return _bss_binary_from_counts(obs, hits, misses, false_alarms, correct_negatives)
     counts = _contingency_table(obs, mod, threshold, axis=axis)
     return _bss_binary_from_counts(obs, *counts)
 
@@ -759,6 +817,37 @@ def _threshold_block_scores(obs, mod, thresholds, kind: str, block_size: int = 6
         raise ValueError(f"Unknown contingency score kind: {kind!r}")
     obs, mod = _align_mixed_pair(obs, mod)
     helper = helpers[kind]
+    if len(thresholds) > 0 and not (_is_dask_backed(obs) or _is_dask_backed(mod)):
+        # Sort-based sweep for in-memory inputs: hits are exactly the pairs
+        # with min(obs, mod) >= t, so all counts follow from three sorted
+        # survival functions in O(N log N + T). Dask inputs keep the blocked
+        # lazy path above (sorting would need a single-chunk gather).
+        if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+            obs_a, mod_a = xr.align(obs, mod, join="inner")
+            o_raw, m_raw = obs_a.values, mod_a.values
+        else:
+            o_raw = obs.values if isinstance(obs, xr.DataArray) else np.asarray(obs)
+            m_raw = mod.values if isinstance(mod, xr.DataArray) else np.asarray(mod)
+        o_b, m_b = np.broadcast_arrays(o_raw, m_raw)
+        mask = ~np.isnan(o_b) & ~np.isnan(m_b)
+        o_vals, m_vals = o_b[mask], m_b[mask]
+        n_valid = o_vals.size
+        thr = np.asarray(thresholds)
+        hits = n_valid - np.searchsorted(np.sort(np.minimum(o_vals, m_vals)), thr, side="left")
+        obs_ge = n_valid - np.searchsorted(np.sort(o_vals), thr, side="left")
+        mod_ge = n_valid - np.searchsorted(np.sort(m_vals), thr, side="left")
+        misses = obs_ge - hits
+        false_alarms = mod_ge - hits
+        correct_negatives = n_valid - hits - misses - false_alarms
+        if isinstance(obs, xr.DataArray):
+            coords = {"threshold": thr}
+            a = xr.DataArray(hits, dims="threshold", coords=coords)
+            b = xr.DataArray(misses, dims="threshold", coords=coords)
+            c = xr.DataArray(false_alarms, dims="threshold", coords=coords)
+            d = xr.DataArray(correct_negatives, dims="threshold", coords=coords)
+        else:
+            a, b, c, d = hits, misses, false_alarms, correct_negatives
+        return helper(obs, a, b, c, d)
     parts = []
     for start in range(0, len(thresholds), block_size):
         th = thresholds[start : start + block_size]

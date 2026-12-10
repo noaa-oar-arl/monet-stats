@@ -277,9 +277,11 @@ def NMdnB(
         )
         return _update_history(res, "Normalized Median Bias (NMdnB)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
-        result = np.ma.median(mod_arr - obs_arr, axis=axis) / np.ma.median(obs_arr, axis=axis) * 100.0
+        result = (
+            np.ma.median(np.ma.masked_invalid(mod - obs), axis=axis)
+            / np.ma.median(np.ma.masked_invalid(obs), axis=axis)
+            * 100.0
+        )
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -1622,8 +1624,8 @@ def MPE(
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)).mean() * 100.0
         return _update_history(res, "Mean Peak Error (MPE)")
     else:
-        obs_arr = np.ma.asanyarray(obs)
-        mod_arr = np.ma.asanyarray(mod)
+        obs_arr = np.ma.masked_invalid(obs)
+        mod_arr = np.ma.masked_invalid(mod)
         res = (
             np.ma.abs(np.ma.max(mod_arr, axis=axis) - np.ma.max(obs_arr, axis=axis)) / np.ma.max(obs_arr, axis=axis)
         ).mean() * 100.0

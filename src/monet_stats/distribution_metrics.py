@@ -19,7 +19,67 @@ def _block_rows(blk: np.ndarray, perm: list, n_noncore: int):
     return t.reshape(-1, core_size), nb_shape
 
 
-def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
+# Blocks with at least this many slice rows use the vectorized (flat
+# bincount) histogram kernel; smaller blocks keep the per-row loop, which
+# is faster there and avoids large temporary index arrays.
+_VEC_ROW_THRESHOLD = 256
+
+
+def _bin_index(rows: np.ndarray, lo: np.ndarray, hi: np.ndarray, bins: int):
+    """
+    Vectorized ``np.histogram`` bin indices with exact edge semantics.
+
+    ``lo``/``hi`` are per-row effective edges (already degenerate-expanded).
+    Arithmetic binning is corrected against materialized edges (two passes)
+    so values exactly on edges land in the same bins as ``np.histogram``,
+    including the closed last bin.
+    """
+    n_rows = rows.shape[0]
+    lo = np.broadcast_to(np.asarray(lo, dtype=float).reshape(-1), (n_rows,))
+    hi = np.broadcast_to(np.asarray(hi, dtype=float).reshape(-1), (n_rows,))
+    has_data = ~np.isnan(rows).all(axis=1) if rows.shape[1] else np.zeros(n_rows, dtype=bool)
+    if np.any(has_data & ~(np.isfinite(lo) & np.isfinite(hi))):
+        raise ValueError("range parameter must be finite")
+    width = (hi - lo) / bins
+    edges = lo[:, None] + width[:, None] * np.arange(bins + 1)[None, :]
+    edges[:, -1] = hi
+    valid = ~np.isnan(rows) & (rows >= lo[:, None]) & (rows <= hi[:, None])
+    x = np.where(valid, rows, lo[:, None])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        idx = np.floor((x - lo[:, None]) / width[:, None]).astype(int)
+    idx = np.clip(idx, 0, bins - 1)
+    row_idx = np.arange(n_rows)[:, None]
+    for _ in range(2):
+        idx = np.where(valid & (idx < bins - 1) & (x >= edges[row_idx, idx + 1]), idx + 1, idx)
+        idx = np.where(valid & (idx > 0) & (x < edges[row_idx, idx]), idx - 1, idx)
+    return idx, valid
+
+
+def _effective_edges(lo: np.ndarray, hi: np.ndarray):
+    """Expand degenerate (constant-slice) ranges like ``np.histogram``."""
+    lo = np.asarray(lo, dtype=float).reshape(-1)
+    hi = np.asarray(hi, dtype=float).reshape(-1)
+    degenerate = ~(hi > lo)
+    return np.where(degenerate, lo - 0.5, lo), np.where(degenerate, hi + 0.5, hi)
+
+
+def _hist_rows_vec(rows: np.ndarray, lo: np.ndarray, hi: np.ndarray, bins: int) -> np.ndarray:
+    """Vectorized per-row 1D histogram counts for a (rows × core) block."""
+    idx, valid = _bin_index(rows, lo, hi, bins)
+    flat = (np.arange(rows.shape[0])[:, None] * bins + idx)[valid]
+    return np.bincount(flat, minlength=rows.shape[0] * bins).reshape(rows.shape[0], bins).astype(float)
+
+
+def _hist2_rows_vec(orows, mrows, lo_o, hi_o, lo_m, hi_m, bins: int) -> np.ndarray:
+    """Vectorized per-row joint 2D histogram counts for a block."""
+    idx_o, valid_o = _bin_index(orows, lo_o, hi_o, bins)
+    idx_m, valid_m = _bin_index(mrows, lo_m, hi_m, bins)
+    valid = valid_o & valid_m
+    flat = ((np.arange(orows.shape[0])[:, None] * bins + idx_o) * bins + idx_m)[valid]
+    return np.bincount(flat, minlength=orows.shape[0] * bins * bins).reshape(orows.shape[0], bins, bins).astype(float)
+
+
+def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paired_range=False):
     """
     Per-chunk histogram counts summed over ``core_dims`` (Dask-backed xarray only).
 
@@ -51,8 +111,13 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
     coords = {d: obs.coords[d] for d in noncore if d in obs.coords}
 
     if bin_range is None:
-        o_min, m_min = obs.min(core_dims), mod.min(core_dims)
-        o_max, m_max = obs.max(core_dims), mod.max(core_dims)
+        if paired_range:
+            _valid = obs.notnull() & mod.notnull()
+            o_min, m_min = obs.where(_valid).min(core_dims), mod.where(_valid).min(core_dims)
+            o_max, m_max = obs.where(_valid).max(core_dims), mod.where(_valid).max(core_dims)
+        else:
+            o_min, m_min = obs.min(core_dims), mod.min(core_dims)
+            o_max, m_max = obs.max(core_dims), mod.max(core_dims)
         mn = xr.where(o_min < m_min, o_min, m_min)
         mx = xr.where(o_max > m_max, o_max, m_max)
         fixed_edges = None
@@ -77,10 +142,19 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
     if fixed_edges is None:
 
         def _edges_for(da):
+            def _expand(arr):
+                # Expand to full ndim with singleton core axes so blockwise
+                # aligns edge blocks with the data's leading/trailing axes
+                # correctly regardless of core-dim positions.
+                out = arr
+                for pos in sorted(core_axes, reverse=True):
+                    out = np.expand_dims(out, axis=pos)
+                return out
+
             if not noncore:
-                return (mn.data, mx.data)
+                return (_expand(mn.data), _expand(mx.data))
             spec = {d: int(da.chunksizes[d][0]) for d in noncore}
-            return (mn.chunk(spec).data, mx.chunk(spec).data)
+            return (_expand(mn.chunk(spec).data), _expand(mx.chunk(spec).data))
 
         edge_args_obs = _edges_for(obs)
         edge_args_mod = _edges_for(mod)
@@ -101,6 +175,9 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
                 rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
                 mnf = np.asarray(mn_blk).reshape(-1)
                 mxf = np.asarray(mx_blk).reshape(-1)
+                if rows.shape[0] >= _VEC_ROW_THRESHOLD:
+                    lo_eff, hi_eff = _effective_edges(mnf, mxf)
+                    return _hist_rows_vec(rows, lo_eff, hi_eff, bins).reshape(*nb, bins)
                 out = np.zeros((rows.shape[0], bins))
                 for i, row in enumerate(rows):
                     v = row[~np.isnan(row)]
@@ -124,6 +201,10 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
 
             def _hist_e(blk):
                 rows, nb = _block_rows(np.asarray(blk), perm, n_noncore)
+                if rows.shape[0] >= _VEC_ROW_THRESHOLD:
+                    lo = np.full(rows.shape[0], float(fixed_edges[0]))
+                    hi = np.full(rows.shape[0], float(fixed_edges[-1]))
+                    return _hist_rows_vec(rows, lo, hi, bins).reshape(*nb, bins)
                 out = np.zeros((rows.shape[0], bins))
                 for i, row in enumerate(rows):
                     v = row[~np.isnan(row)]
@@ -153,6 +234,9 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
             mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
             mnf = np.asarray(mn_blk).reshape(-1)
             mxf = np.asarray(mx_blk).reshape(-1)
+            if orows.shape[0] >= _VEC_ROW_THRESHOLD:
+                lo_eff, hi_eff = _effective_edges(mnf, mxf)
+                return _hist2_rows_vec(orows, mrows, lo_eff, hi_eff, lo_eff, hi_eff, bins).reshape(*nb, bins, bins)
             out = np.zeros((orows.shape[0], bins, bins))
             for i in range(orows.shape[0]):
                 valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
@@ -180,6 +264,12 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False):
         def _hist2_e(o_blk, m_blk):
             orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
             mrows, _ = _block_rows(np.asarray(m_blk), perm, n_noncore)
+            if orows.shape[0] >= _VEC_ROW_THRESHOLD:
+                lo_o = np.full(orows.shape[0], float(edges_o[0]))
+                hi_o = np.full(orows.shape[0], float(edges_o[-1]))
+                lo_m = np.full(orows.shape[0], float(edges_m[0]))
+                hi_m = np.full(orows.shape[0], float(edges_m[-1]))
+                return _hist2_rows_vec(orows, mrows, lo_o, hi_o, lo_m, hi_m, bins).reshape(*nb, bins, bins)
             out = np.zeros((orows.shape[0], bins, bins))
             for i in range(orows.shape[0]):
                 valid = ~np.isnan(orows[i]) & ~np.isnan(mrows[i])
@@ -216,6 +306,26 @@ def _entropy_sum(p, q):
     q_safe = xr.where(q > 0, q, 1.0)
     p_safe = xr.where(p > 0, p, 1.0)
     return xr.where(p > 0, p_safe * np.log(p_safe / q_safe), 0.0).sum("bin")
+
+
+def _paired_axis_reduce(o_arr: np.ndarray, m_arr: np.ndarray, axis, func) -> np.ndarray:
+    """Apply ``func(a_slice, b_slice)`` along ``axis`` over paired arrays.
+
+    ``np.apply_along_axis`` does not slice auxiliary arrays as expected for
+    two-array reductions and ``np.rollaxis`` mishandles the destination
+    argument here, so move the reduction axis last and loop over slices.
+    """
+    axes = (axis,) if isinstance(axis, (int, np.integer)) else tuple(axis)
+    axes = tuple(int(a) % o_arr.ndim for a in axes)
+    dest = list(range(-len(axes), 0))
+    o_moved = np.moveaxis(o_arr, axes, dest)
+    m_moved = np.moveaxis(m_arr, axes, dest)
+    out_shape = o_moved.shape[: -len(axes)] if axes else o_moved.shape
+    core_size = int(np.prod(o_moved.shape[-len(axes) :], dtype=int)) if axes else 1
+    o_flat = o_moved.reshape(-1, core_size)
+    m_flat = m_moved.reshape(-1, core_size)
+    out = np.array([func(a, b) for a, b in zip(o_flat, m_flat)])
+    return out.reshape(out_shape)
 
 
 def WassersteinDistance(
@@ -310,7 +420,7 @@ def WassersteinDistance(
         return _wasserstein_numpy(o_arr.flatten(), m_arr.flatten())
 
     # For multi-dimensional numpy with axis, use apply_along_axis
-    res = np.apply_along_axis(lambda x, y: _wasserstein_numpy(x, y), axis, o_arr, m_arr)
+    res = _paired_axis_reduce(o_arr, m_arr, axis, _wasserstein_numpy)
     return res.item() if np.ndim(res) == 0 else res
 
 
@@ -444,13 +554,8 @@ def KLDivergence(
     def _wrapper(o_slice, m_slice):
         return _kl_numpy(o_slice, m_slice, bins, bin_range)
 
-    o_rolled = np.rollaxis(o_arr, axis, -1)
-    m_rolled = np.rollaxis(m_arr, axis, -1)
-    shape_other = o_rolled.shape[:-1]
-    o_flat = o_rolled.reshape(-1, o_rolled.shape[-1])
-    m_flat = m_rolled.reshape(-1, m_rolled.shape[-1])
-    results = np.array([_wrapper(o, m) for o, m in zip(o_flat, m_flat)])
-    return results.reshape(shape_other) if shape_other else results.item()
+    _res = _paired_axis_reduce(o_arr, m_arr, axis, _wrapper)
+    return _res.item() if np.ndim(_res) == 0 else _res
 
 
 def JensenShannonDivergence(
@@ -573,13 +678,8 @@ def JensenShannonDivergence(
     def _wrapper(o_slice, m_slice):
         return _js_numpy(o_slice, m_slice, bins, bin_range)
 
-    o_rolled = np.rollaxis(o_arr, axis, -1)
-    m_rolled = np.rollaxis(m_arr, axis, -1)
-    shape_other = o_rolled.shape[:-1]
-    o_flat = o_rolled.reshape(-1, o_rolled.shape[-1])
-    m_flat = m_rolled.reshape(-1, m_rolled.shape[-1])
-    results = np.array([_wrapper(o, m) for o, m in zip(o_flat, m_flat)])
-    return results.reshape(shape_other) if shape_other else results.item()
+    _res = _paired_axis_reduce(o_arr, m_arr, axis, _wrapper)
+    return _res.item() if np.ndim(_res) == 0 else _res
 
 
 def EnergyDistance(
@@ -666,13 +766,8 @@ def EnergyDistance(
     def _wrapper(o_slice, m_slice):
         return _energy_numpy(o_slice, m_slice)
 
-    o_rolled = np.rollaxis(o_arr, axis, -1)
-    m_rolled = np.rollaxis(m_arr, axis, -1)
-    shape_other = o_rolled.shape[:-1]
-    o_flat = o_rolled.reshape(-1, o_rolled.shape[-1])
-    m_flat = m_rolled.reshape(-1, m_rolled.shape[-1])
-    results = np.array([_wrapper(o, m) for o, m in zip(o_flat, m_flat)])
-    return results.reshape(shape_other) if shape_other else results.item()
+    _res = _paired_axis_reduce(o_arr, m_arr, axis, _wrapper)
+    return _res.item() if np.ndim(_res) == 0 else _res
 
 
 def SinkhornDistance(
@@ -788,13 +883,8 @@ def SinkhornDistance(
     def _wrapper(o_slice, m_slice):
         return _sinkhorn_numpy(o_slice, m_slice, epsilon, max_iter)
 
-    o_rolled = np.rollaxis(o_arr, axis, -1)
-    m_rolled = np.rollaxis(m_arr, axis, -1)
-    shape_other = o_rolled.shape[:-1]
-    o_flat = o_rolled.reshape(-1, o_rolled.shape[-1])
-    m_flat = m_rolled.reshape(-1, m_rolled.shape[-1])
-    results = np.array([_wrapper(o, m) for o, m in zip(o_flat, m_flat)])
-    return results.reshape(shape_other) if shape_other else results.item()
+    _res = _paired_axis_reduce(o_arr, m_arr, axis, _wrapper)
+    return _res.item() if np.ndim(_res) == 0 else _res
 
 
 def MutualInformation(
@@ -899,7 +989,7 @@ def MutualInformation(
             core_dims = list(reduction_dim)
 
         if _is_dask_backed(obs) and _is_dask_backed(mod):
-            (joint_counts,) = _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=True)
+            (joint_counts,) = _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=True, paired_range=True)
             tot = joint_counts.sum(("bin_obs", "bin_mod"))
             tot_safe = xr.where(tot > 0, tot, 1.0)
             p_xy = joint_counts / tot_safe
@@ -940,13 +1030,8 @@ def MutualInformation(
     def _wrapper(o_slice, m_slice):
         return _mi_numpy(o_slice, m_slice, bins, bin_range)
 
-    o_rolled = np.rollaxis(o_arr, axis, -1)
-    m_rolled = np.rollaxis(m_arr, axis, -1)
-    shape_other = o_rolled.shape[:-1]
-    o_flat = o_rolled.reshape(-1, o_rolled.shape[-1])
-    m_flat = m_rolled.reshape(-1, m_rolled.shape[-1])
-    results = np.array([_wrapper(o, m) for o, m in zip(o_flat, m_flat)])
-    return results.reshape(shape_other) if shape_other else results.item()
+    _res = _paired_axis_reduce(o_arr, m_arr, axis, _wrapper)
+    return _res.item() if np.ndim(_res) == 0 else _res
 
 
 def quantile_bias(obs: xr.DataArray, mod: xr.DataArray, *, q=0.5, dim=None) -> xr.DataArray:

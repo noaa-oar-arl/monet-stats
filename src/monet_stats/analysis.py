@@ -190,8 +190,11 @@ def kz_filter(
 
     if isinstance(data, xr.Dataset):
         # Apply to each variable in the dataset
-        res = data.map(kz_filter, m=m, k=k, dim=dim)
+        res = data.map(kz_filter, m=m, k=k, dim=dim, axis=axis)
         return _update_history(res, f"KZ filter (m={m}, k={k})")
+
+    if isinstance(data, xr.DataArray) and dim not in data.dims:
+        dim = data.dims[axis]
 
     # Xarray DataArray path
     if isinstance(data, xr.DataArray) and is_lazy(data):
@@ -1025,11 +1028,21 @@ def _gradient_unit(f: xr.DataArray, dim: str) -> xr.DataArray:
             "Shape of array too small to calculate a numerical gradient, "
             "at least (edge_order + 1) elements are required."
         )
-    grad = (f.shift({dim: -1}) - f.shift({dim: 1})) / 2.0
-    idx = xr.DataArray(np.arange(n), dims=dim)
-    grad = xr.where(idx == 0, f.isel({dim: 1}) - f.isel({dim: 0}), grad)
-    grad = xr.where(idx == n - 1, f.isel({dim: -1}) - f.isel({dim: -2}), grad)
-    return grad
+    # Operate on raw data arrays: xarray-level shift/isel arithmetic would
+    # align on auxiliary coordinates and can force their computation.
+    ax = f.get_axis_num(dim)
+    data = f.data
+
+    def _slc(sl):
+        idx = [slice(None)] * data.ndim
+        idx[ax] = sl
+        return tuple(idx)
+
+    grad = (data[_slc(slice(2, None))] - data[_slc(slice(0, -2))]) / 2.0
+    first_edge = data[_slc(slice(1, 2))] - data[_slc(slice(0, 1))]
+    last_edge = data[_slc(slice(-1, None))] - data[_slc(slice(-2, -1))]
+    grad = np.concatenate([first_edge, grad, last_edge], axis=ax)
+    return xr.DataArray(grad, coords=f.coords, dims=f.dims, attrs=f.attrs)
 
 
 def _unwrap_lazy(a: xr.DataArray, dim: str) -> xr.DataArray:

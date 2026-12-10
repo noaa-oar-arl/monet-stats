@@ -11,6 +11,8 @@ from .error_metrics import IOA, RMSE, IOA_m
 from .utils_stats import (
     _align_mixed_pair,
     _finite_pairs,
+    _is_dask_backed,
+    _nanmask_inputs,
     _resolve_axis_to_dim,
     _update_history,
     _warn_if_core_chunk_large,
@@ -43,6 +45,150 @@ __all__ = [
     "E1_prime",
     "IOA_prime",
 ]
+
+
+def _paired_moments(obs: xr.DataArray, mod: xr.DataArray, dim) -> dict:
+    """
+    Paired population moments (n, means, variances, covariance) in two passes.
+
+    Pass 1 accumulates ``[n, Σo, Σm]`` per chunk; pass 2 accumulates centered
+    ``[Σ(o−ō)², Σ(m−m̄)², Σ(o−ō)(m−m̄)]`` with centering inside the block
+    function. The centered form avoids the catastrophic cancellation of raw
+    ``Σx² − (Σx)²/n`` moments at large offsets. Inputs must already be
+    aligned DataArrays; validity is ``isfinite`` on both (pairwise), matching
+    ``_finite_pairs`` semantics. Dask-backed inputs only.
+    """
+    dims = [dim] if isinstance(dim, str) else list(dim)
+    noncore = [d for d in obs.dims if d not in dims]
+    if mod.dims != obs.dims:
+        mod = mod.transpose(*obs.dims)
+    order = [*noncore, *dims]
+    o_t = obs.transpose(*order)
+    m_t = mod.transpose(*order)
+    n_non = len(noncore)
+    n_core = len(dims)
+    core_axes = tuple(range(n_non, n_non + n_core))
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+    out_chunks = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((3,),)
+
+    def _wrap(partials_da):
+        return xr.DataArray(
+            partials_da,
+            dims=[*noncore, "partial"],
+            coords={**coords, "partial": np.arange(3)},
+        )
+
+    def _p1(o_blk, m_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        valid = np.isfinite(o) & np.isfinite(m)
+        return np.stack(
+            [
+                valid.sum(axis=core_axes),
+                np.where(valid, o, 0.0).sum(axis=core_axes),
+                np.where(valid, m, 0.0).sum(axis=core_axes),
+            ],
+            axis=-1,
+        ).astype(float)
+
+    p1 = _wrap(
+        o_t.data.map_blocks(_p1, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks)
+    )
+    n = p1.isel(partial=0).drop_vars("partial", errors="ignore")
+    denom = n.where(n > 0)
+    mean_o = (p1.isel(partial=1) / denom).drop_vars("partial", errors="ignore")
+    mean_m = (p1.isel(partial=2) / denom).drop_vars("partial", errors="ignore")
+
+    def _p2(o_blk, m_blk, mo_blk, mm_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        valid = np.isfinite(o) & np.isfinite(m)
+        mo_arr = np.asarray(mo_blk, dtype=np.float64)
+        mm_arr = np.asarray(mm_blk, dtype=np.float64)
+        mo = mo_arr.reshape(*mo_arr.shape[:n_non], *([1] * n_core))
+        mm = mm_arr.reshape(*mm_arr.shape[:n_non], *([1] * n_core))
+        oc = np.where(valid, o - mo, 0.0)
+        mc = np.where(valid, m - mm, 0.0)
+        return np.stack(
+            [(oc * oc).sum(axis=core_axes), (mc * mc).sum(axis=core_axes), (oc * mc).sum(axis=core_axes)], axis=-1
+        ).astype(float)
+
+    # Expand mean arrays to full ndim (singleton core axes) so blockwise
+    # aligns them with o_t's leading non-core axes, not trailing ones.
+    def _expand_mean(arr):
+        out = arr
+        for _ in range(n_core):
+            out = out[..., None]
+        return out
+
+    if noncore:
+        _mean_spec = tuple(o_t.chunksizes[d] for d in noncore)
+        mean_o_data = _expand_mean(mean_o.data.rechunk(_mean_spec))
+        mean_m_data = _expand_mean(mean_m.data.rechunk(_mean_spec))
+    else:
+        mean_o_data, mean_m_data = _expand_mean(mean_o.data), _expand_mean(mean_m.data)
+    p2 = _wrap(
+        o_t.data.map_blocks(
+            _p2,
+            m_t.data,
+            mean_o_data,
+            mean_m_data,
+            dtype=float,
+            drop_axis=core_axes,
+            new_axis=[n_non],
+            chunks=out_chunks,
+        )
+    )
+    return {
+        "n": n,
+        "mean_o": mean_o,
+        "mean_m": mean_m,
+        "var_o": (p2.isel(partial=0) / denom).drop_vars("partial", errors="ignore"),
+        "var_m": (p2.isel(partial=1) / denom).drop_vars("partial", errors="ignore"),
+        "cov": (p2.isel(partial=2) / denom).drop_vars("partial", errors="ignore"),
+    }
+
+
+def _triple_sums(a: xr.DataArray, b: xr.DataArray, dim) -> dict:
+    """One-pass ``[Σa², Σb², Σab]`` over ``dim`` for Dask-backed DataArrays."""
+    dims = [dim] if isinstance(dim, str) else list(dim)
+    noncore = [d for d in a.dims if d not in dims]
+    if b.dims != a.dims:
+        b = b.transpose(*a.dims)
+    order = [*noncore, *dims]
+    a_t = a.transpose(*order)
+    b_t = b.transpose(*order)
+    n_non = len(noncore)
+    core_axes = tuple(range(n_non, n_non + len(dims)))
+    coords = {d: a_t.coords[d] for d in noncore if d in a_t.coords}
+
+    def _p3(a_blk, b_blk):
+        av = np.asarray(a_blk, dtype=np.float64)
+        bv = np.asarray(b_blk, dtype=np.float64)
+        valid = np.isfinite(av) & np.isfinite(bv)
+        ao = np.where(valid, av, 0.0)
+        bo = np.where(valid, bv, 0.0)
+        return np.stack(
+            [(ao * ao).sum(axis=core_axes), (bo * bo).sum(axis=core_axes), (ao * bo).sum(axis=core_axes)], axis=-1
+        ).astype(float)
+
+    partials = xr.DataArray(
+        a_t.data.map_blocks(
+            _p3,
+            b_t.data,
+            dtype=float,
+            drop_axis=core_axes,
+            new_axis=[n_non],
+            chunks=tuple(tuple(a_t.chunksizes[d]) for d in noncore) + ((3,),),
+        ),
+        dims=[*noncore, "partial"],
+        coords={**coords, "partial": np.arange(3)},
+    )
+    return {
+        "a2": partials.isel(partial=0).drop_vars("partial", errors="ignore"),
+        "b2": partials.isel(partial=1).drop_vars("partial", errors="ignore"),
+        "ab": partials.isel(partial=2).drop_vars("partial", errors="ignore"),
+    }
 
 
 def R2(
@@ -87,6 +233,10 @@ def R2(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            r = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+            return _update_history(r**2, "R2")
         # Use native xarray correlation for speed and laziness (Aero Protocol)
         r = xr.corr(obs, mod, dim=dim)
         # xr.corr returns NaN if variance is zero or data is empty
@@ -495,9 +645,12 @@ def d1(
 
         return _update_history(result, "d1")
     else:
-        num = np.ma.abs(np.subtract(obs, mod)).sum(axis=axis)
-        mean_obs = np.ma.mean(obs, axis=axis, keepdims=True)
-        denom = (np.ma.abs(np.subtract(mod, mean_obs)) + np.ma.abs(np.subtract(obs, mean_obs))).sum(axis=axis)
+        num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mod))), axis=axis)
+        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        denom = np.ma.sum(
+            np.ma.masked_invalid(np.ma.abs(np.subtract(mod, mean_obs)) + np.ma.abs(np.subtract(obs, mean_obs))),
+            axis=axis,
+        )
         with np.errstate(divide="ignore", invalid="ignore"):
             result = 1.0 - (num / denom)
             result = np.where((num == 0) & (denom == 0), 1.0, result)
@@ -555,9 +708,9 @@ def E1(
 
         return _update_history(result, "E1")
     else:
-        num = np.ma.abs(np.subtract(obs, mod)).sum(axis=axis)
-        mean_obs = np.ma.mean(obs, axis=axis, keepdims=True)
-        denom = np.ma.abs(np.subtract(obs, mean_obs)).sum(axis=axis)
+        num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mod))), axis=axis)
+        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        denom = np.ma.sum(np.ma.masked_invalid(np.ma.abs(np.subtract(obs, mean_obs))), axis=axis)
         with np.errstate(divide="ignore", invalid="ignore"):
             result = 1.0 - (num / denom)
             result = np.where((num == 0) & (denom == 0), 1.0, result)
@@ -625,8 +778,8 @@ def WDIOA_m(
 
         return _update_history(result, "WDIOA_m")
     else:
-        obsmean = np.ma.mean(obs, axis=axis, keepdims=True)
-        num = np.ma.sum(np.ma.abs(circlebias_m(np.subtract(obs, mod))), axis=axis)
+        obsmean = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
+        num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(circlebias_m(np.subtract(obs, mod)))), axis=axis)
         denom = np.ma.sum(
             np.ma.abs(circlebias_m(np.subtract(mod, obsmean))) + np.ma.abs(circlebias_m(np.subtract(obs, obsmean))),
             axis=axis,
@@ -695,10 +848,12 @@ def WDIOA(
 
         return _update_history(result, "WDIOA")
     else:
-        num = np.ma.sum(np.ma.abs(circlebias(np.subtract(obs, mod))), axis=axis)
-        mean_obs = np.ma.mean(obs, axis=axis, keepdims=True)
+        num = np.ma.sum(np.ma.masked_invalid(np.ma.abs(circlebias(np.subtract(obs, mod)))), axis=axis)
+        mean_obs = np.ma.mean(np.ma.masked_invalid(obs), axis=axis, keepdims=True)
         denom = np.ma.sum(
-            np.ma.abs(circlebias(np.subtract(mod, mean_obs))) + np.ma.abs(circlebias(np.subtract(obs, mean_obs))),
+            np.ma.masked_invalid(
+                np.ma.abs(circlebias(np.subtract(mod, mean_obs))) + np.ma.abs(circlebias(np.subtract(obs, mean_obs)))
+            ),
             axis=axis,
         )
         result = np.where(denom == 0, 1.0, 1.0 - (num / denom))
@@ -741,6 +896,10 @@ def AC(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            result = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+            return _update_history(result, "AC")
         obs_bar = obs.mean(dim=dim)
         mod_bar = mod.mean(dim=dim)
         obs_anom = obs - obs_bar
@@ -750,6 +909,7 @@ def AC(
         result = p1 / p2
         return _update_history(result, "AC")
     else:
+        obs, mod = _nanmask_inputs(obs, mod)
         obs_bar = np.ma.mean(obs, axis=axis)
         mod_bar = np.ma.mean(mod, axis=axis)
         if axis is not None:
@@ -765,6 +925,112 @@ def AC(
         p2 = np.ma.sqrt(np.ma.multiply(np.ma.sum(obs_anom**2, axis=axis), np.ma.sum(mod_anom**2, axis=axis)))
         result = p1 / p2
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
+
+
+def _wdac_kernel(obs: xr.DataArray, mod: xr.DataArray, dim) -> xr.DataArray:
+    """
+    WDAC via dual-accumulator partials (Dask-backed inputs only).
+
+    Pass 1: unpaired (``~isnan``) radian means per field. Pass 2: paired
+    sin-product sum plus unpaired sin² sums, centered inside the block.
+    This preserves WDAC's mixed paired/unpaired masking exactly while
+    replacing five reduction trees with two map_blocks passes.
+    """
+    dims = [dim] if isinstance(dim, str) else list(dim)
+    noncore = [d for d in obs.dims if d not in dims]
+    if mod.dims != obs.dims:
+        mod = mod.transpose(*obs.dims)
+    order = [*noncore, *dims]
+    o_t = (obs * (np.pi / 180.0)).transpose(*order)
+    m_t = (mod * (np.pi / 180.0)).transpose(*order)
+    n_non = len(noncore)
+    n_core = len(dims)
+    core_axes = tuple(range(n_non, n_non + n_core))
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+
+    def _wrap(da, ncomp):
+        return xr.DataArray(da, dims=[*noncore, "partial"], coords={**coords, "partial": np.arange(ncomp)})
+
+    def _p1(o_blk, m_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        vo = ~np.isnan(o)
+        vm = ~np.isnan(m)
+        return np.stack(
+            [
+                np.where(vo, o, 0.0).sum(axis=core_axes),
+                vo.sum(axis=core_axes),
+                np.where(vm, m, 0.0).sum(axis=core_axes),
+                vm.sum(axis=core_axes),
+            ],
+            axis=-1,
+        ).astype(float)
+
+    chunks4 = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),)
+    p1 = _wrap(
+        o_t.data.map_blocks(_p1, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=chunks4), 4
+    )
+    mean_o = (p1.isel(partial=0) / p1.isel(partial=1).where(p1.isel(partial=1) > 0)).drop_vars(
+        "partial", errors="ignore"
+    )
+    mean_m = (p1.isel(partial=2) / p1.isel(partial=3).where(p1.isel(partial=3) > 0)).drop_vars(
+        "partial", errors="ignore"
+    )
+
+    def _p2(o_blk, m_blk, mo_blk, mm_blk):
+        o = np.asarray(o_blk, dtype=np.float64)
+        m = np.asarray(m_blk, dtype=np.float64)
+        vo = ~np.isnan(o)
+        vm = ~np.isnan(m)
+        mo_arr = np.asarray(mo_blk, dtype=np.float64)
+        mm_arr = np.asarray(mm_blk, dtype=np.float64)
+        mo = mo_arr.reshape(*mo_arr.shape[:n_non], *([1] * n_core))
+        mm = mm_arr.reshape(*mm_arr.shape[:n_non], *([1] * n_core))
+        with np.errstate(invalid="ignore"):
+            sin_o = np.where(vo, np.sin(np.where(vo, o - mo, 0.0)), 0.0)
+            sin_m = np.where(vm, np.sin(np.where(vm, m - mm, 0.0)), 0.0)
+        sin_o = np.where(np.isnan(sin_o), 0.0, sin_o)
+        sin_m = np.where(np.isnan(sin_m), 0.0, sin_m)
+        return np.stack(
+            [
+                (sin_o * sin_m).sum(axis=core_axes),
+                (sin_o * sin_o).sum(axis=core_axes),
+                (sin_m * sin_m).sum(axis=core_axes),
+            ],
+            axis=-1,
+        ).astype(float)
+
+    chunks3 = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((3,),)
+
+    def _expand_mean_w(arr):
+        out = arr
+        for _ in range(n_core):
+            out = out[..., None]
+        return out
+
+    if noncore:
+        _mean_spec_w = tuple(o_t.chunksizes[d] for d in noncore)
+        mean_o_data_w = _expand_mean_w(mean_o.data.rechunk(_mean_spec_w))
+        mean_m_data_w = _expand_mean_w(mean_m.data.rechunk(_mean_spec_w))
+    else:
+        mean_o_data_w, mean_m_data_w = _expand_mean_w(mean_o.data), _expand_mean_w(mean_m.data)
+    p2 = _wrap(
+        o_t.data.map_blocks(
+            _p2,
+            m_t.data,
+            mean_o_data_w,
+            mean_m_data_w,
+            dtype=float,
+            drop_axis=core_axes,
+            new_axis=[n_non],
+            chunks=chunks3,
+        ),
+        3,
+    )
+    prod = p2.isel(partial=0).drop_vars("partial", errors="ignore")
+    o2 = p2.isel(partial=1).drop_vars("partial", errors="ignore")
+    m2 = p2.isel(partial=2).drop_vars("partial", errors="ignore")
+    return prod / np.sqrt(o2 * m2)
 
 
 def WDAC(
@@ -803,6 +1069,8 @@ def WDAC(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            return _update_history(_wdac_kernel(obs, mod, dim), "WDAC")
         obs_rad = obs * np.pi / 180.0
         mod_rad = mod * np.pi / 180.0
         obs_anom = obs_rad - obs_rad.mean(dim=dim)
@@ -814,8 +1082,8 @@ def WDAC(
         result = numerator / denominator
         return _update_history(result, "WDAC")
     else:
-        obs_rad = np.deg2rad(obs)
-        mod_rad = np.deg2rad(mod)
+        obs_rad = np.deg2rad(np.ma.masked_invalid(obs))
+        mod_rad = np.deg2rad(np.ma.masked_invalid(mod))
         if axis is not None:
             obs_bar_rad = np.ma.mean(obs_rad, axis=axis, keepdims=True)
             mod_bar_rad = np.ma.mean(mod_rad, axis=axis, keepdims=True)
@@ -881,9 +1149,15 @@ def taylor_skill(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        std_obs = obs.std(dim=dim)
-        std_mod = mod.std(dim=dim)
-        corr = xr.corr(obs, mod, dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            std_obs = np.sqrt(mom["var_o"])
+            std_mod = np.sqrt(mom["var_m"])
+            corr = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+        else:
+            std_obs = obs.std(dim=dim)
+            std_mod = mod.std(dim=dim)
+            corr = xr.corr(obs, mod, dim=dim)
 
         # Calculate Taylor Skill Score using the common formula
         # S = 4 * (1 + R) / ( (sigma_p/sigma_o + sigma_o/sigma_p)^2 * (1 + R_max) )
@@ -892,21 +1166,21 @@ def taylor_skill(
         result = (4.0 * (corr + 1.0)) / ((norm_std + 1.0 / norm_std) ** 2 * 2.0)
         return _update_history(result, "taylor_skill")
     else:
-        std_obs = np.ma.std(obs, axis=axis)
-        std_mod = np.ma.std(mod, axis=axis)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs_f, mod_f = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
+        std_obs = np.nanstd(obs_f, axis=axis)
+        std_mod = np.nanstd(mod_f, axis=axis)
         from scipy.stats import pearsonr
 
         if axis is None:
-            if np.ma.is_masked(obs):
-                corr = pearsonr(obs.compressed(), mod.compressed())[0]
-            else:
-                corr = pearsonr(obs, mod)[0]
+            _oc, _mc = matchedcompressed(obs, mod)
+            corr = pearsonr(_oc, _mc)[0] if len(_oc) >= 2 else np.nan
         else:
             # Vectorized correlation over axis for numpy
-            obs_mean = np.nanmean(obs, axis=axis, keepdims=True)
-            mod_mean = np.nanmean(mod, axis=axis, keepdims=True)
-            obs_anom = obs - obs_mean
-            mod_anom = mod - mod_mean
+            obs_mean = np.nanmean(obs_f, axis=axis, keepdims=True)
+            mod_mean = np.nanmean(mod_f, axis=axis, keepdims=True)
+            obs_anom = obs_f - obs_mean
+            mod_anom = mod_f - mod_mean
             num_corr = np.nansum(obs_anom * mod_anom, axis=axis)
             den_corr = np.sqrt(np.nansum(obs_anom**2, axis=axis) * np.nansum(mod_anom**2, axis=axis))
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -968,9 +1242,15 @@ def KGE(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        r = xr.corr(obs, mod, dim=dim)
-        alpha = mod.std(dim=dim) / obs.std(dim=dim)
-        beta = mod.mean(dim=dim) / obs.mean(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            r = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+            alpha = np.sqrt(mom["var_m"]) / np.sqrt(mom["var_o"])
+            beta = mom["mean_m"] / mom["mean_o"]
+        else:
+            r = xr.corr(obs, mod, dim=dim)
+            alpha = mod.std(dim=dim) / obs.std(dim=dim)
+            beta = mod.mean(dim=dim) / obs.mean(dim=dim)
         result = 1.0 - ((r - 1.0) ** 2 + (alpha - 1.0) ** 2 + (beta - 1.0) ** 2) ** 0.5
         return _update_history(result, "KGE")
     else:
@@ -984,18 +1264,21 @@ def KGE(
                 r, _ = pearsonr(obsc, modc)
         else:
             # Manual vectorized correlation for numpy with axis
-            obs_mean = np.nanmean(obs, axis=axis, keepdims=True)
-            mod_mean = np.nanmean(mod, axis=axis, keepdims=True)
-            obs_std = obs - obs_mean
-            mod_std = mod - mod_mean
+            _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+            obs_mean = np.ma.mean(_o_pm, axis=axis, keepdims=True)
+            mod_mean = np.ma.mean(_m_pm, axis=axis, keepdims=True)
+            obs_std = _o_pm - obs_mean
+            mod_std = _m_pm - mod_mean
             num = np.nansum(obs_std * mod_std, axis=axis)
             den = np.sqrt(np.nansum(obs_std**2, axis=axis) * np.nansum(mod_std**2, axis=axis))
             with np.errstate(divide="ignore", invalid="ignore"):
                 r = num / den
                 r = np.where(np.isnan(r), 0.0, r)
 
-        alpha = np.ma.std(mod, axis=axis) / np.ma.std(obs, axis=axis)
-        beta = np.ma.mean(mod, axis=axis) / np.ma.mean(obs, axis=axis)
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        _obs_f, _mod_f = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
+        alpha = np.nanstd(_mod_f, axis=axis) / np.nanstd(_obs_f, axis=axis)
+        beta = np.nanmean(_mod_f, axis=axis) / np.nanmean(_obs_f, axis=axis)
         result = 1.0 - ((r - 1.0) ** 2 + (alpha - 1.0) ** 2 + (beta - 1.0) ** 2) ** 0.5
         return result.item() if np.ndim(result) == 0 else result
 
@@ -1036,6 +1319,10 @@ def pearsonr(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            result = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+            return _update_history(result, "pearsonr")
         # Use native xarray correlation for speed and laziness (Aero Protocol)
         result = xr.corr(obs, mod, dim=dim)
         return _update_history(result, "pearsonr")
@@ -1104,6 +1391,7 @@ def spearmanr(
     >>> spearmanr(obs, mod)
     0.8660254037844387
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     # Handle Xarray/NumPy alignment and dimension resolution
     is_xr = isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray)
 
@@ -1140,10 +1428,17 @@ def spearmanr(
         obs_masked = np.where(mask, np.nan, obs)
         mod_masked = np.where(mask, np.nan, mod)
 
-    def _rank_wrapper(data, axis):
+    def _rank_wrapper(data, axis, ncore=1):
         # Handle all-NaN slices to avoid Scipy warnings or errors
         if np.all(np.isnan(data)):
             return np.full(data.shape, np.nan)
+        if ncore > 1 and data.ndim > 1:
+            # Flatten trailing core dims so ranks are global over the core
+            # slice, not within each core sub-axis.
+            core_shape = data.shape[-ncore:]
+            flat = data.reshape(-1, int(np.prod(core_shape)))
+            ranked = rankdata(flat, axis=-1, nan_policy="omit")
+            return ranked.reshape(data.shape)
         return rankdata(data, axis=axis, nan_policy="omit")
 
     # Use apply_ufunc for rankdata to support both NumPy and Xarray/Dask
@@ -1157,7 +1452,7 @@ def spearmanr(
             obs_masked,
             input_core_dims=[icd],
             output_core_dims=[icd],
-            kwargs={"axis": -1},
+            kwargs={"axis": -1, "ncore": len(icd)},
             dask="parallelized",
             dask_gufunc_kwargs={"allow_rechunk": True},
             output_dtypes=[float],
@@ -1168,7 +1463,7 @@ def spearmanr(
             mod_masked,
             input_core_dims=[icd],
             output_core_dims=[icd],
-            kwargs={"axis": -1},
+            kwargs={"axis": -1, "ncore": len(icd)},
             dask="parallelized",
             dask_gufunc_kwargs={"allow_rechunk": True},
             output_dtypes=[float],
@@ -1254,6 +1549,7 @@ def kendalltau(
     >>> kendalltau(obs, mod)
     1.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     from scipy.stats import kendalltau as _kendalltau
 
     # Handle Xarray/NumPy alignment and dimension resolution
@@ -1386,14 +1682,19 @@ def CCC(
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
-        # Calculate means
-        obs_mean = obs.mean(dim=dim)
-        mod_mean = mod.mean(dim=dim)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            mom = _paired_moments(obs, mod, dim)
+            obs_mean, mod_mean = mom["mean_o"], mom["mean_m"]
+            obs_var, mod_var, covar = mom["var_o"], mom["var_m"], mom["cov"]
+        else:
+            # Calculate means
+            obs_mean = obs.mean(dim=dim)
+            mod_mean = mod.mean(dim=dim)
 
-        # Calculate variances and covariance
-        obs_var = obs.var(dim=dim)
-        mod_var = mod.var(dim=dim)
-        covar = ((obs - obs_mean) * (mod - mod_mean)).mean(dim=dim)
+            # Calculate variances and covariance
+            obs_var = obs.var(dim=dim)
+            mod_var = mod.var(dim=dim)
+            covar = ((obs - obs_mean) * (mod - mod_mean)).mean(dim=dim)
 
         # Calculate CCC
         numerator = 2 * covar
@@ -1401,6 +1702,8 @@ def CCC(
         result = numerator / denominator
         return _update_history(result, "CCC")
     else:
+        _o_pm, _m_pm = _nanmask_inputs(obs, mod)
+        obs, mod = _o_pm.filled(np.nan), _m_pm.filled(np.nan)
         # Calculate means
         obs_mean = np.nanmean(obs, axis=axis)
         mod_mean = np.nanmean(mod, axis=axis)
@@ -1478,13 +1781,13 @@ def E1_prime(
     else:
         if axis is None:
             obs_c, mod_c = matchedcompressed(obs, mod)
-            obs_mean_kd = np.nanmean(obs_c)
+            obs_mean_kd = np.ma.mean(np.ma.masked_invalid(obs))
         else:
             obs_c, mod_c = obs, mod
             obs_mean_kd = np.nanmean(obs_c, axis=axis, keepdims=True)
 
         num = np.nansum(np.abs(obs_c - mod_c), axis=axis)
-        denom = np.nansum(np.abs(obs_c - obs_mean_kd), axis=axis)
+        denom = np.nansum(np.abs(np.ma.masked_invalid(obs) - obs_mean_kd), axis=axis)
         with np.errstate(divide="ignore", invalid="ignore"):
             result = 1.0 - (num / denom)
             if np.ndim(result) == 0:
@@ -1552,7 +1855,7 @@ def IOA_prime(
     else:
         if axis is None:
             obs_c, mod_c = matchedcompressed(obs, mod)
-            obsmean_kd = np.nanmean(obs_c)
+            obsmean_kd = np.ma.mean(np.ma.masked_invalid(obs))
         else:
             obs_c, mod_c = obs, mod
             obsmean_kd = np.nanmean(obs_c, axis=axis, keepdims=True)
@@ -1582,9 +1885,20 @@ def anomaly_correlation(
     """
     from .utils_stats import _reference_pairs
 
+    _, climatology = _align_mixed_pair(obs, climatology)
     obs, mod, climatology, weights = _reference_pairs(obs, mod, climatology, weights)
     observed = obs - climatology
     modeled = mod - climatology
+    if weights is None and _is_dask_backed(observed) and _is_dask_backed(modeled):
+        dim_resolved = _resolve_axis_to_dim(observed, dim)
+        if centered:
+            mom = _paired_moments(observed, modeled, dim_resolved)
+            result = mom["cov"] / np.sqrt(mom["var_o"] * mom["var_m"])
+            return _update_history(result, "Centered anomaly correlation")
+        sums = _triple_sums(observed, modeled, dim_resolved)
+        denominator = np.sqrt(sums["a2"] * sums["b2"])
+        result = sums["ab"] / denominator.where(denominator > 0)
+        return _update_history(result.clip(-1, 1), "Anomaly correlation")
     if centered:
         return _update_history(xr.corr(observed, modeled, dim=dim, weights=weights), "Centered anomaly correlation")
     product = observed * modeled

@@ -165,14 +165,15 @@ def block_bootstrap(
 
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
-        obs = ensure_single_chunk(obs, dim)
-        mod = ensure_single_chunk(mod, dim)
+        xdim = dim if dim in obs.dims else obs.dims[axis]
+        obs = ensure_single_chunk(obs, xdim)
+        mod = ensure_single_chunk(mod, xdim)
 
         res = xr.apply_ufunc(
             _bootstrap_numpy,
             obs,
             mod,
-            input_core_dims=[[dim], [dim]],
+            input_core_dims=[[xdim], [xdim]],
             output_core_dims=[["bootstrap"]],
             vectorize=True,
             dask="parallelized",
@@ -242,6 +243,8 @@ def paired_block_bootstrap(
         raise ValueError("target direction requires a finite target")
     if isinstance(min_pairs, bool) or not isinstance(min_pairs, (int, np.integer)) or min_pairs < 2:
         raise ValueError("min_pairs must be an integer of at least 2")
+    _, forecast = _align_mixed_pair(obs, forecast)
+    _, control = _align_mixed_pair(obs, control)
     obs, forecast, control = xr.align(obs, forecast, control, join="inner", copy=False)
     obs, forecast, control = xr.broadcast(obs, forecast, control)
     common = np.isfinite(obs) & np.isfinite(forecast) & np.isfinite(control)

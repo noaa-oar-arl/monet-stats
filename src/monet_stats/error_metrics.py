@@ -406,7 +406,11 @@ def NMdnGE(
         return _update_history(result, "NMdnGE")
     else:
         result = (
-            np.ma.masked_invalid(np.ma.median(np.ma.abs(mod - obs), axis=axis) / np.ma.mean(obs, axis=axis)) * 100.0
+            np.ma.masked_invalid(
+                np.ma.median(np.ma.masked_invalid(np.ma.abs(mod - obs)), axis=axis)
+                / np.ma.mean(np.ma.masked_invalid(obs), axis=axis)
+            )
+            * 100.0
         )
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
@@ -444,7 +448,7 @@ def NO(
     else:
         # Resolve string axes via the (unused) mod DataArray's dims when available.
         np_axis = _numpy_axis(mod, axis)
-        result = (~np.ma.getmaskarray(obs)).sum(axis=np_axis)
+        result = (~np.ma.getmaskarray(np.ma.masked_invalid(obs))).sum(axis=np_axis)
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -522,7 +526,7 @@ def NP(
         return mod.count(dim=dim)
     else:
         np_axis = _numpy_axis(obs, axis)
-        result = (~np.ma.getmaskarray(mod)).sum(axis=np_axis)
+        result = (~np.ma.getmaskarray(np.ma.masked_invalid(mod))).sum(axis=np_axis)
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -1141,7 +1145,7 @@ def MedAE(
         result.attrs.update({k: v for k, v in obs.attrs.items() if k not in result.attrs})
         return _update_history(result, "MedAE")
     else:
-        result = np.ma.median(np.ma.abs(np.subtract(mod, obs)), axis=axis)
+        result = np.ma.median(np.ma.masked_invalid(np.ma.abs(np.subtract(mod, obs))), axis=axis)
         return result.item() if hasattr(result, "item") and np.ndim(result) == 0 else result
 
 
@@ -1413,12 +1417,11 @@ def MASE(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
-        # Calculate naive forecast error (using previous observation)
-        if "time" in obs.dims:
-            naive_error = abs(obs - obs.shift(time=1)).mean(dim=dim, skipna=True)
-        else:
-            # Fallback if time is not named 'time'
-            naive_error = abs(obs - obs.shift({obs.dims[0]: 1})).mean(dim=dim, skipna=True)
+        # Calculate naive forecast error (using previous observation along
+        # the reduction dimension; global reductions prefer 'time').
+        _dims = [dim] if isinstance(dim, str) else list(dim) if dim is not None else list(obs.dims)
+        _shift_dim = "time" if dim is None and "time" in obs.dims else _dims[0]
+        naive_error = abs(obs - obs.shift({_shift_dim: 1})).mean(dim=dim, skipna=True)
 
         model_error = abs(mod - obs).mean(dim=dim, keep_attrs=True)
         result = model_error / naive_error
@@ -1432,7 +1435,7 @@ def MASE(
             naive_diff = np.ma.diff(obs_arr, axis=axis)
             naive_error = np.ma.mean(np.ma.abs(naive_diff), axis=axis)
         else:
-            naive_diff = np.ma.diff(obs_arr.ravel())
+            naive_diff = np.ma.diff(obs_arr, axis=0)
             naive_error = np.ma.mean(np.ma.abs(naive_diff))
         o_, m_ = _nanmask_inputs(obs, mod)
         model_error = np.ma.mean(np.ma.abs(m_ - o_), axis=axis)
@@ -1724,9 +1727,8 @@ def NSE_beta(
         result = mod.mean(dim=dim) / obs.mean(dim=dim)
         return _update_history(result, "NSE_beta")
     else:
-        o_, m_ = _nanmask_inputs(obs, mod)
         with np.errstate(invalid="ignore", divide="ignore"):
-            result = np.ma.mean(m_, axis=axis) / np.ma.mean(o_, axis=axis)
+            result = np.ma.mean(np.ma.masked_invalid(mod), axis=axis) / np.ma.mean(np.ma.masked_invalid(obs), axis=axis)
         if hasattr(result, "item") and np.ndim(result) == 0:
             return np.nan if np.ma.is_masked(result) else result.item()
         return result
@@ -1860,7 +1862,7 @@ def IOA(
         mod_m = np.ma.masked_invalid(mod)
         if obs_m.count() == 0:
             return np.nan
-        obs_mean = np.ma.mean(obs_m, axis=axis, keepdims=True)
+        obs_mean = np.ma.mean(_nanmask_inputs(obs, mod)[0], axis=axis, keepdims=True)
         num = np.ma.sum((obs_m - mod_m) ** 2, axis=axis)
         denom = np.ma.sum((np.ma.abs(mod_m - obs_mean) + np.ma.abs(obs_m - obs_mean)) ** 2, axis=axis)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -1965,11 +1967,9 @@ def MASE_mod(
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
-        # Calculate naive forecast error (using previous observation)
-        if "time" in obs.dims:
-            naive_error = abs(obs - obs.shift(time=1)).mean(dim=dim, skipna=True)
-        else:
-            naive_error = abs(obs - obs.shift({obs.dims[0]: 1})).mean(dim=dim, skipna=True)
+        _dims = [dim] if isinstance(dim, str) else list(dim) if dim is not None else list(obs.dims)
+        _shift_dim = "time" if dim is None and "time" in obs.dims else _dims[0]
+        naive_error = abs(obs - obs.shift({_shift_dim: 1})).mean(dim=dim, skipna=True)
 
         model_error = abs(mod - obs).mean(dim=dim, keep_attrs=True)
         # Avoid division by zero
@@ -1984,7 +1984,7 @@ def MASE_mod(
             naive_diff = np.ma.diff(obs_arr, axis=axis)
             naive_error = np.ma.mean(np.ma.abs(naive_diff), axis=axis)
         else:
-            naive_diff = np.ma.diff(obs_arr.ravel())
+            naive_diff = np.ma.diff(obs_arr, axis=0)
             naive_error = np.ma.mean(np.ma.abs(naive_diff))
         o_, m_ = _nanmask_inputs(obs, mod)
         model_error = np.ma.mean(np.ma.abs(m_ - o_), axis=axis)
@@ -2036,8 +2036,8 @@ def RMSE_norm(
         if o_.count() == 0:
             return np.nan
         rmse = np.ma.sqrt(np.ma.mean((m_ - o_) ** 2, axis=axis))
-        obs_min = np.ma.min(o_, axis=axis)
-        obs_max = np.ma.max(o_, axis=axis)
+        obs_min = np.ma.min(np.ma.masked_invalid(obs), axis=axis)
+        obs_max = np.ma.max(np.ma.masked_invalid(obs), axis=axis)
         obs_range = obs_max - obs_min
         # Avoid division by zero
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -2087,8 +2087,8 @@ def MAE_norm(
         if o_.count() == 0:
             return np.nan
         mae = np.ma.mean(np.ma.abs(m_ - o_), axis=axis)
-        obs_min = np.ma.min(o_, axis=axis)
-        obs_max = np.ma.max(o_, axis=axis)
+        obs_min = np.ma.min(np.ma.masked_invalid(obs), axis=axis)
+        obs_max = np.ma.max(np.ma.masked_invalid(obs), axis=axis)
         obs_range = obs_max - obs_min
         # Avoid division by zero
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -2199,7 +2199,7 @@ def NMSE(
         if obs_m.count() == 0:
             return np.nan
         mse = np.ma.mean((mod_m - obs_m) ** 2, axis=axis)
-        obs_var = np.ma.var(obs_m, axis=axis)
+        obs_var = np.ma.var(_nanmask_inputs(obs, mod)[0], axis=axis)
         # Handle case where variance is 0 (perfect agreement)
         with np.errstate(divide="ignore", invalid="ignore"):
             result = np.where(obs_var == 0, np.nan, mse / obs_var)
@@ -2448,9 +2448,8 @@ def VOLUMETRIC_ERROR(
         result = abs(mod_sum - obs_sum) / abs(obs_sum)
         return _update_history(result, "VOLUMETRIC_ERROR")
     else:
-        o_, m_ = _nanmask_inputs(obs, mod)
-        obs_sum = np.ma.sum(o_, axis=axis)
-        mod_sum = np.ma.sum(m_, axis=axis)
+        obs_sum = np.ma.sum(np.ma.masked_invalid(obs), axis=axis)
+        mod_sum = np.ma.sum(np.ma.masked_invalid(mod), axis=axis)
         with np.errstate(invalid="ignore", divide="ignore"):
             result = np.ma.abs(mod_sum - obs_sum) / np.ma.abs(obs_sum)
         if np.ndim(result) == 0:
@@ -2505,13 +2504,15 @@ def CORR_INDEX(
     else:
         # Fallback to numpy-compatible logic
         obs_m = np.ma.masked_invalid(obs)
-        mod_m = np.ma.masked_invalid(mod)
         if obs_m.count() < 2:
             return np.nan
         if axis is None:
             from scipy.stats import pearsonr
 
-            result = pearsonr(obs_m.compressed(), mod_m.compressed())[0]
+            _o_cm, _m_cm = _nanmask_inputs(obs, mod)
+            if _o_cm.count() < 2:
+                return np.nan
+            result = pearsonr(_o_cm.compressed(), _m_cm.compressed())[0]
             return result.item() if hasattr(result, "item") else float(result)
         else:
             # Manual vectorized correlation over axis for robustness across scipy versions

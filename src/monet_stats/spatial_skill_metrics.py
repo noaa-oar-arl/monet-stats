@@ -214,6 +214,12 @@ def VETS(
         # Resolve reduction dimensions
         reduction_dim = _resolve_axis_to_dim(obs, dim if dim is not None else axis)
 
+        # Pairwise-mask first (matching the NumPy path's _nanmask_inputs):
+        # positions invalid in either input contribute to no sum.
+        valid = obs.notnull() & mod.notnull()
+        obs = obs.where(valid)
+        mod = mod.where(valid)
+
         # Use xr.where for minimum/maximum to be safer with dask
         hits = xr.where(obs < mod, obs, mod).sum(dim=reduction_dim)
         sum_obs = obs.sum(dim=reduction_dim)

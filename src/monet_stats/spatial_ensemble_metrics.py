@@ -63,6 +63,7 @@ def EDS(
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
+        reduction_dim = _resolve_axis_to_dim(obs, dim if dim is not None else axis)
         obs_bin = obs >= threshold
         mod_bin = mod >= threshold
 
@@ -70,10 +71,10 @@ def EDS(
         obs_bin = obs_bin & mask
         mod_bin = mod_bin & mask
 
-        hits = (obs_bin & mod_bin).sum(dim=dim)
-        n_obs = obs_bin.sum(dim=dim)
-        n_mod = mod_bin.sum(dim=dim)
-        n = mask.sum(dim=dim)
+        hits = (obs_bin & mod_bin).sum(dim=reduction_dim)
+        n_obs = obs_bin.sum(dim=reduction_dim)
+        n_mod = mod_bin.sum(dim=reduction_dim)
+        n = mask.sum(dim=reduction_dim)
 
         # EDS = log(hits/n) / log(n_obs*n_mod / n^2)
         # Avoid log(0) and division by zero
@@ -227,6 +228,7 @@ def CRPSS(
     """Compare ensemble CRPS to a reference ensemble or deterministic forecast."""
     from .utils_stats import _prepare_pairs
 
+    _, reference = _align_mixed_pair(obs, reference)
     forecast_score = CRPS(ensemble, obs, axis=member_dim, fair=fair)
     ref_dim = reference_member_dim or member_dim
     if ref_dim in reference.dims:
@@ -246,6 +248,7 @@ def spread_rmse(
     """Return RMS ensemble spread and ensemble-mean RMSE on common complete cases."""
     from .utils_stats import _prepare_pairs
 
+    _, obs = _align_ensemble_pair(ensemble, obs, member_dim)
     if member_dim in obs.dims:
         raise ValueError("Observations must not include the member dimension.")
     ensemble, obs = xr.align(ensemble.astype("float64"), obs, join="inner", copy=False)
@@ -370,6 +373,71 @@ def BSS(
             reference = reference if isinstance(reference, xr.DataArray) else xr.DataArray(reference, dims=obs.dims)
             obs, mod, reference = xr.align(obs, mod, reference, join="inner", copy=False)
         reduction_dim = _resolve_axis_to_dim(obs, dim if dim is not None else axis)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            # One-pass partials [n, Σe, Σ(p−e)², Σ(r−e)²] over a common valid
+            # mask, replacing three reduction trees. Scalar/None references
+            # need no reference pass (binary-event algebra below).
+            dims_list = [reduction_dim] if isinstance(reduction_dim, str) else list(reduction_dim)
+            obs_b, mod_b = xr.broadcast(obs, mod)
+            ref_array = None
+            if reference is not None and not np.isscalar(reference):
+                ref_array, obs_b, mod_b = xr.broadcast(reference, obs_b, mod_b)
+            noncore = [d for d in obs_b.dims if d not in dims_list]
+            order = [*noncore, *dims_list]
+            o_t = obs_b.transpose(*order)
+            m_t = mod_b.transpose(*order)
+            n_non = len(noncore)
+            core_axes = tuple(range(n_non, n_non + len(dims_list)))
+            coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+            out_chunks = tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((4,),)
+
+            def _bss_p(o_blk, p_blk, r_blk=None):
+                o = np.asarray(o_blk, dtype=np.float64)
+                p = np.asarray(p_blk, dtype=np.float64)
+                valid = np.isfinite(o) & np.isfinite(p) & (p >= 0) & (p <= 1)
+                if r_blk is not None:
+                    r = np.asarray(r_blk, dtype=np.float64)
+                    valid = valid & np.isfinite(r) & (r >= 0) & (r <= 1)
+                e = np.where(valid, (o >= threshold).astype(np.float64), 0.0)
+                pe = np.where(valid, p - e, 0.0)
+                parts = [
+                    valid.sum(axis=core_axes).astype(float),
+                    e.sum(axis=core_axes),
+                    (pe * pe).sum(axis=core_axes),
+                ]
+                if r_blk is not None:
+                    re = np.where(valid, np.asarray(r_blk, dtype=np.float64) - e, 0.0)
+                    parts.append((re * re).sum(axis=core_axes))
+                else:
+                    parts.append(np.zeros_like(parts[0]))
+                return np.stack(parts, axis=-1)
+
+            if ref_array is not None:
+                r_t = ref_array.transpose(*order)
+                r_data = r_t.data.rechunk(tuple(o_t.chunksizes[d] for d in order))
+                partials_da = o_t.data.map_blocks(
+                    _bss_p, m_t.data, r_data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks
+                )
+            else:
+                partials_da = o_t.data.map_blocks(
+                    _bss_p, m_t.data, dtype=float, drop_axis=core_axes, new_axis=[n_non], chunks=out_chunks
+                )
+            partials = xr.DataArray(partials_da, dims=[*noncore, "partial"], coords={**coords, "partial": np.arange(4)})
+            n_valid = partials.isel(partial=0).drop_vars("partial", errors="ignore")
+            sum_e = partials.isel(partial=1).drop_vars("partial", errors="ignore")
+            bs_sum = partials.isel(partial=2).drop_vars("partial", errors="ignore")
+            ref_sum = partials.isel(partial=3).drop_vars("partial", errors="ignore")
+            denom_n = n_valid.where(n_valid > 0)
+            if reference is None:
+                rate = sum_e / denom_n
+                ref_mean = rate * (1 - rate)
+            elif np.isscalar(reference):
+                c_val = float(reference)
+                ref_mean = (sum_e * (1 - c_val) ** 2 + (n_valid - sum_e) * c_val**2) / denom_n
+            else:
+                ref_mean = ref_sum / denom_n
+            skill = _skill_score(bs_sum / denom_n, ref_mean)
+            return _update_history(skill, "Brier Skill Score (BSS)")
         valid = np.isfinite(obs) & _valid_probability(mod)
         if reference is not None:
             valid = valid & _valid_probability(reference)
@@ -552,6 +620,15 @@ def SAL(
         # non-spatial dimensions remain parallel.
         obs = ensure_single_chunk(obs, spatial_dims)  # type: ignore[arg-type]
         mod = ensure_single_chunk(mod, spatial_dims)  # type: ignore[arg-type]
+
+    if not is_xr:
+        o_arr = np.asarray(obs, dtype=float)
+        m_arr = np.asarray(mod, dtype=float)
+        if o_arr.ndim == 2:
+            return _sal_numpy(o_arr, m_arr, threshold)
+        lead_shape = o_arr.shape[:-2]
+        _results = np.array([_sal_numpy(o_arr[idx], m_arr[idx], threshold) for idx in np.ndindex(lead_shape)])
+        return tuple(_results[..., i].reshape(lead_shape) for i in range(3))
 
     res_s, res_a, res_l = xr.apply_ufunc(
         _sal_wrapper,
@@ -741,11 +818,30 @@ def reliability_diagram(
             def _rel_blk(o_blk, p_blk):
                 orows, nb = _block_rows(np.asarray(o_blk), perm, n_noncore)
                 prows, _ = _block_rows(np.asarray(p_blk), perm, n_noncore)
-                out = np.zeros((orows.shape[0], 3, n_bins))
-                for i in range(orows.shape[0]):
+                n_rows = orows.shape[0]
+                if n_rows >= 256:
+                    # Flat vectorized bincounts (validity masked before idx).
+                    valid = np.isfinite(orows) & np.isfinite(prows) & (prows >= 0) & (prows <= 1)
+                    idx = np.clip(np.floor(np.clip(np.where(valid, prows, 0.0), 0, 1) * n_bins), 0, n_bins - 1).astype(
+                        int
+                    )
+                    flat_idx = (np.arange(n_rows)[:, None] * n_bins + idx)[valid]
+                    out = np.zeros((n_rows, 3, n_bins))
+                    out[:, 0] = np.bincount(flat_idx, minlength=n_rows * n_bins).reshape(n_rows, n_bins)
+                    out[:, 1] = np.bincount(flat_idx, weights=prows[valid], minlength=n_rows * n_bins).reshape(
+                        n_rows, n_bins
+                    )
+                    out[:, 2] = np.bincount(
+                        flat_idx,
+                        weights=(orows[valid] >= threshold).astype(float),
+                        minlength=n_rows * n_bins,
+                    ).reshape(n_rows, n_bins)
+                    return out.reshape(*nb, 3, n_bins)
+                out = np.zeros((n_rows, 3, n_bins))
+                for i in range(n_rows):
                     o_row, p_row = orows[i], prows[i]
                     valid = np.isfinite(o_row) & np.isfinite(p_row) & (p_row >= 0) & (p_row <= 1)
-                    idx = np.floor(np.clip(p_row, 0, 1) * n_bins)
+                    idx = np.floor(np.clip(np.where(valid, p_row, 0.0), 0, 1) * n_bins)
                     idx = np.clip(idx, 0, n_bins - 1).astype(int)
                     w_valid = valid.astype(float)
                     out[i, 0] = np.bincount(idx, weights=w_valid, minlength=n_bins)

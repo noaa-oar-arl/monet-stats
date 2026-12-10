@@ -488,6 +488,169 @@ def test_translation_speed_mixed_inputs():
     np.testing.assert_allclose(res.compute().values, translation_speed(lat=lat_np, lon=lon_np, time=time))
 
 
+def test_paired_moment_metrics_lazy_matches_eager(data):
+    """pearsonr/R2/KGE/taylor/CCC/AC/WDAC via the two-pass moment kernel."""
+    from monet_stats.correlation_metrics import AC, CCC, KGE, R2, WDAC, pearsonr, taylor_skill
+
+    obs_np, mod_np, coords = data
+    obs = _lazy(obs_np, coords, 25)
+    mod = _lazy(mod_np, coords, 31)
+    obs_e = xr.DataArray(obs_np, dims=DIMS, coords=coords)
+    mod_e = xr.DataArray(mod_np, dims=DIMS, coords=coords)
+    for fn in (pearsonr, R2, KGE, taylor_skill, CCC, AC, WDAC):
+        res = fn(obs, mod, axis="time")
+        assert hasattr(res.data, "chunks"), fn.__name__
+        np.testing.assert_allclose(res.compute().values, fn(obs_e, mod_e, axis="time").values, equal_nan=True)
+
+
+def test_anomaly_and_bss_kernels_lazy_matches_eager(data):
+    from monet_stats.contingency_metrics import BSS_binary
+    from monet_stats.correlation_metrics import anomaly_correlation
+    from monet_stats.spatial_ensemble_metrics import BSS
+
+    obs_np, mod_np, coords = data
+    obs = _lazy(obs_np, coords, 29)
+    mod = _lazy(mod_np, coords, 37)
+    obs_e = xr.DataArray(obs_np, dims=DIMS, coords=coords)
+    mod_e = xr.DataArray(mod_np, dims=DIMS, coords=coords)
+    clim = xr.DataArray(np.full_like(obs_np, 0.7), dims=DIMS, coords=coords).chunk({"time": 41})
+    clim_e = xr.DataArray(np.full_like(obs_np, 0.7), dims=DIMS, coords=coords)
+    for centered in (False, True):
+        res = anomaly_correlation(obs, mod, clim, dim="time", centered=centered)
+        assert hasattr(res.data, "chunks")
+        np.testing.assert_allclose(
+            res.compute().values, anomaly_correlation(obs_e, mod_e, clim_e, dim="time", centered=centered).values
+        )
+    prob = xr.DataArray(np.clip(mod_np, 0, 1.2), dims=DIMS, coords=coords).chunk({"time": 19})
+    prob_e = xr.DataArray(np.clip(mod_np, 0, 1.2), dims=DIMS, coords=coords)
+    for kwargs_lazy, kwargs_eager in [
+        ({}, {}),
+        ({"reference": 0.3}, {"reference": 0.3}),
+        ({"reference": prob}, {"reference": prob_e}),
+    ]:
+        res = BSS(obs, prob, dim="time", **kwargs_lazy)
+        assert hasattr(res.data, "chunks")
+        np.testing.assert_allclose(
+            res.compute().values, BSS(obs_e, prob_e, dim="time", **kwargs_eager).values, equal_nan=True
+        )
+    res = BSS_binary(obs, mod, threshold=1.0, axis="time")
+    assert hasattr(res.data, "chunks")
+    np.testing.assert_allclose(
+        res.compute().values, BSS_binary(obs_e, mod_e, threshold=1.0, axis="time").values, equal_nan=True
+    )
+
+
+def test_vectorized_histogram_kernel_many_sites():
+    """Exercise the >=256-row vectorized histogram path with tied data."""
+    rng = np.random.default_rng(7)
+    obs_np = rng.integers(0, 8, size=(200, 300)).astype(float) * 0.5
+    mod_np = obs_np + rng.integers(-1, 2, size=obs_np.shape) * 0.5
+    obs_np[:, 0] = 2.0
+    mod_np[:, 0] = 2.0
+    obs_np[::37, :] = np.nan
+    coords = {"t": np.arange(200), "x": np.arange(300)}
+    obs = xr.DataArray(obs_np, dims=["t", "x"], coords=coords).chunk({"t": 37, "x": 64})
+    mod = xr.DataArray(mod_np, dims=["t", "x"], coords=coords).chunk({"t": 41, "x": 48})
+    for fn in (KLDivergence, JensenShannonDivergence, MutualInformation):
+        for kwargs in ({}, {"bin_range": (0.0, 3.5)}):
+            res = fn(obs, mod, dim="t", bins=10, **kwargs)
+            assert hasattr(res.data, "chunks"), fn.__name__
+            expected = np.array([fn(obs_np[:, j], mod_np[:, j], bins=10, **kwargs) for j in range(300)])
+            np.testing.assert_allclose(res.compute().values, expected, equal_nan=True, atol=1e-12)
+
+
+def test_reliability_vectorized_kernel_many_sites():
+    rng = np.random.default_rng(3)
+    obs_np = (rng.random((240, 300)) > 0.5).astype(float)
+    prob_np = np.clip(obs_np + rng.normal(0, 0.3, obs_np.shape), 0, 1)
+    prob_np[::29, :] = np.nan
+    coords = {"t": np.arange(240), "x": np.arange(300)}
+    obs = xr.DataArray(obs_np, dims=["t", "x"], coords=coords).chunk({"t": 31, "x": 64})
+    prob = xr.DataArray(prob_np, dims=["t", "x"], coords=coords).chunk({"t": 31, "x": 48})
+    res = reliability_diagram(obs, prob, dim="t", n_bins=10).compute()
+    for j in (0, 1, 17, 299):
+        expected = reliability_diagram(obs_np[:, j], prob_np[:, j], axis=0, n_bins=10)
+        for key in expected:
+            np.testing.assert_allclose(res[key].isel(x=j).values, np.asarray(expected[key]), equal_nan=True)
+
+
+def test_eager_lazy_consistency_asymmetric_nan():
+    """Eager NumPy and xarray paths must agree under asymmetric NaNs."""
+    from monet_stats.correlation_metrics import (
+        AC,
+        CCC,
+        E1,
+        KGE,
+        WDAC,
+        WDIOA,
+        E1_prime,
+        IOA_prime,
+        WDIOA_m,
+        d1,
+        taylor_skill,
+    )
+    from monet_stats.error_metrics import (
+        CORR_INDEX,
+        IOA,
+        MASE,
+        NMSE,
+        NO,
+        NP,
+        VOLUMETRIC_ERROR,
+        MAE_norm,
+        MedAE,
+        NMdnGE,
+        NSE_beta,
+        RMSE_norm,
+    )
+    from monet_stats.relative_metrics import MPE, NMdnB
+
+    rng = np.random.default_rng(0)
+    obs_np = rng.random((7, 5)) * 360
+    mod_np = obs_np + rng.normal(0, 20, obs_np.shape)
+    obs_np[1, 2] = np.nan
+    mod_np[2, 2] = np.nan
+    obs = xr.DataArray(obs_np, dims=["t", "x"])
+    mod = xr.DataArray(mod_np, dims=["t", "x"])
+    fns = [
+        IOA,
+        NMSE,
+        NSE_beta,
+        RMSE_norm,
+        MAE_norm,
+        VOLUMETRIC_ERROR,
+        MASE,
+        MedAE,
+        NMdnGE,
+        NP,
+        NO,
+        CORR_INDEX,
+        NMdnB,
+        MPE,
+        CCC,
+        KGE,
+        AC,
+        WDAC,
+        taylor_skill,
+        d1,
+        E1,
+        E1_prime,
+        IOA_prime,
+        WDIOA,
+        WDIOA_m,
+    ]
+    for fn in fns:
+        for kwargs_lazy, kwargs_eager in [({}, {}), ({"axis": "t"}, {"axis": 0})]:
+            lazy = fn(obs, mod, **kwargs_lazy)
+            eager = fn(obs_np, mod_np, **kwargs_eager)
+            np.testing.assert_allclose(
+                np.asarray(lazy.values if hasattr(lazy, "values") else lazy, dtype=float),
+                np.asarray(eager, dtype=float),
+                equal_nan=True,
+                err_msg=fn.__name__,
+            )
+
+
 def test_recommend_chunks_targets_bytes():
     import dask.array as da
 

@@ -9,7 +9,7 @@ import xarray as xr
 
 from .correlation_metrics import KGE  # noqa: F401
 from .error_metrics import MAE, MAPE, MASE, MSE  # noqa: F401
-from .utils_stats import _finite_pairs, _nanmask_inputs, _resolve_axis_to_dim, _update_history
+from .utils_stats import _align_mixed_pair, _finite_pairs, _nanmask_inputs, _resolve_axis_to_dim, _update_history
 
 __all__ = ["NSE", "NSEm", "NSElog", "rNSE", "mNSE", "PC", "KGE", "MAE", "MAPE", "MASE", "MSE"]
 
@@ -55,6 +55,7 @@ def NSE(
     0.992
     """
     # Standardize to DataArray if either input is a DataArray (Aero Protocol)
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
@@ -237,6 +238,7 @@ def rNSE(
     0.994261721483555
     """
     epsilon = 1e-8
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
@@ -323,6 +325,7 @@ def mNSE(
     >>> mNSE(obs, mod)
     0.92
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
@@ -406,6 +409,7 @@ def PC(
     >>> PC(obs, mod)
     75.0
     """
+    obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
@@ -446,6 +450,7 @@ def mse_skill_score(
     """Compare forecast MSE to reference MSE over identical weighted samples."""
     from .utils_stats import _reference_pairs, _skill_score
 
+    _, reference = _align_mixed_pair(obs, reference)
     obs, mod, reference, weights = _reference_pairs(obs, mod, reference, weights)
     forecast_error = (mod - obs) ** 2
     reference_error = (reference - obs) ** 2
