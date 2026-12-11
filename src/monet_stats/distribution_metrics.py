@@ -195,16 +195,28 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
             mx = np.where(omax > mmax, omax, mmax)
             return np.stack([mn, mx], axis=-1)
 
-        agg_da = range_partials.data.map_blocks(
-            _range_agg,
-            dtype=float,
-            drop_axis=[*core_axes_t, len(order)],
-            new_axis=[n_noncore],
-            chunks=tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((2,),),
-        )
-        agg = xr.DataArray(agg_da, dims=[*noncore, "range"], coords={**coords, "range": np.arange(2)})
-        mn = agg.isel(range=0).drop_vars("range", errors="ignore")
-        mx = agg.isel(range=1).drop_vars("range", errors="ignore")
+        # Fan-in aggregation gathers all core-block partials into one task per
+        # non-core block; bound that with tree reductions when the core block
+        # count is very large (partials are tiny, so trees stay cheap).
+        _n_core_blocks = int(np.prod([len(range_partials.chunksizes[d]) for d in core_dims], dtype=int))
+        if _n_core_blocks <= 4096:
+            agg_da = range_partials.data.map_blocks(
+                _range_agg,
+                dtype=float,
+                drop_axis=[*core_axes_t, len(order)],
+                new_axis=[n_noncore],
+                chunks=tuple(tuple(o_t.chunksizes[d]) for d in noncore) + ((2,),),
+            )
+            agg = xr.DataArray(agg_da, dims=[*noncore, "range"], coords={**coords, "range": np.arange(2)})
+            mn = agg.isel(range=0).drop_vars("range", errors="ignore")
+            mx = agg.isel(range=1).drop_vars("range", errors="ignore")
+        else:
+            _omin = range_partials.isel(range=0).min(core_dims)
+            _omax = range_partials.isel(range=1).max(core_dims)
+            _mmin = range_partials.isel(range=2).min(core_dims)
+            _mmax = range_partials.isel(range=3).max(core_dims)
+            mn = xr.where(_omin < _mmin, _omin, _mmin)
+            mx = xr.where(_omax > _mmax, _omax, _mmax)
         fixed_edges = None
         width = (mx - mn) / bins
     elif bin_range is None:

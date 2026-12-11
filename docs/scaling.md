@@ -45,11 +45,11 @@ reduction axis works and task size stays bounded by the input chunk size:
 - Contingency metrics (`HSS`, `ETS`, …) — per-chunk contingency counts.
 - Histogram-based distribution metrics (`KLDivergence`,
   `JensenShannonDivergence`, `MutualInformation`) — per-chunk histograms
-  summed over the reduction axis when **both** inputs are Dask-backed
-  (mixed/eager inputs fall back to single-chunk-per-slice). Bin edges remain
-  per-slice (combined obs/mod min/max) unless `bin_range` is given. The
-  reliability diagram is decomposable for all inputs: per-bin sums over
-  fixed [0, 1] probability bins.
+  summed over the reduction axis whenever **either** input is Dask-backed
+  (the eager partner is wrapped as lazily-chunked Dask over the in-memory
+  array). Bin edges remain per-slice (combined obs/mod min/max) unless
+  `bin_range` is given. The reliability diagram is decomposable for all
+  inputs: per-bin sums over fixed [0, 1] probability bins.
 
 ## Slice-global metrics (single chunk per slice)
 
