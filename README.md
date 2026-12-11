@@ -55,6 +55,27 @@ from monet_stats.contingency_metrics import HSS, ETS
 skill = HSS(obs, mod, minval=50.0)
 ```
 
+### Scaling to Large Datasets (Dask)
+
+Metrics stay lazy on Dask-backed inputs. Decomposable statistics (means,
+quantiles on modern backends, correlations, contingency counts, and — when
+both inputs are Dask-backed — histogram-based divergences) tree-reduce over
+chunks; slice-global statistics (e.g. Wasserstein distance, SAL, ranks)
+compute one slice per task and warn when the estimated per-input slice
+exceeds ~256 MiB. Size chunks by bytes, not element counts:
+
+```python
+import xarray as xr
+from monet_stats import recommend_chunks
+
+obs = xr.open_dataset("obs.nc")["variable"]
+obs = obs.chunk(recommend_chunks(obs))  # ~128 MiB target per chunk
+bias = MB(obs, mod, axis="time")  # lazy until .compute() / write
+```
+
+See the [Scaling with Dask](https://noaa-oar-arl.github.io/monet-stats/scaling/)
+guide for details.
+
 ### Xarray Accessor
 
 Chain operations directly on Xarray objects using the `.monet_stats` namespace:

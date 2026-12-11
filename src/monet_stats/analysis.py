@@ -10,7 +10,7 @@ import pandas as pd
 import xarray as xr
 from scipy.ndimage import convolve1d
 
-from .utils_stats import _update_history, ensure_single_chunk, is_lazy
+from .utils_stats import _update_history, ensure_single_chunk, is_lazy, lazy_quantile
 
 
 def resample_data(
@@ -164,6 +164,23 @@ def kz_filter(
         kernel = np.convolve(kernel, boxcar)
 
     if not isinstance(data, (xr.DataArray, xr.Dataset)):
+        if hasattr(data, "chunks"):
+            # Raw chunked array (e.g. Dask): overlapped convolution, stays lazy.
+            import dask.array as da
+
+            ax = axis % int(np.ndim(data)) if np.ndim(data) else 0
+
+            def _kz_conv(x):
+                return convolve1d(x, kernel, axis=ax, mode="constant", cval=np.nan)
+
+            return da.map_overlap(
+                _kz_conv,
+                data,
+                depth={ax: len(kernel) // 2},
+                boundary="none",
+                dtype=float,
+                meta=np.array([], dtype=float),
+            )
         # Fast path for NumPy using single convolution
         res_np = np.asanyarray(data, dtype=float)
         # Use scipy.ndimage.convolve1d for multi-dimensional support and speed.
@@ -173,8 +190,11 @@ def kz_filter(
 
     if isinstance(data, xr.Dataset):
         # Apply to each variable in the dataset
-        res = data.map(kz_filter, m=m, k=k, dim=dim)
+        res = data.map(kz_filter, m=m, k=k, dim=dim, axis=axis)
         return _update_history(res, f"KZ filter (m={m}, k={k})")
+
+    if isinstance(data, xr.DataArray) and dim not in data.dims:
+        dim = data.dims[axis]
 
     # Xarray DataArray path
     if isinstance(data, xr.DataArray) and is_lazy(data):
@@ -213,6 +233,13 @@ def kz_filter(
     def _kz_wrapper(x: np.ndarray, kernel: np.ndarray) -> np.ndarray:
         return convolve1d(x, kernel, axis=-1, mode="constant", cval=np.nan)
 
+    # Move the filter axis last so the wrapper's axis=-1 is correct regardless
+    # of dimension order, then restore the original order afterwards.
+    orig_dims = list(data.dims)
+    transposed = bool(orig_dims) and dim != orig_dims[-1]
+    if transposed:
+        data = data.transpose(*[d for d in orig_dims if d != dim], dim)
+
     # Ensure dimension is in a single chunk for apply_ufunc
     data = ensure_single_chunk(data, dim)
 
@@ -226,6 +253,8 @@ def kz_filter(
         output_dtypes=[float],
         keep_attrs=True,
     )
+    if transposed:
+        res = res.transpose(*orig_dims)
 
     return _update_history(res, f"KZ filter (m={m}, k={k})")
 
@@ -467,11 +496,16 @@ def percentile(
         Computed percentiles.
     """
     if isinstance(data, (xr.DataArray, xr.Dataset)):
-        # Ensure dimension is in a single chunk for Dask-backed arrays
-        data = ensure_single_chunk(data, dim)
+        # xarray uses 0-1 for quantile, so divide by 100. lazy_quantile avoids
+        # forcing `dim` into a single chunk on backends that support
+        # multi-chunk quantiles.
+        res = lazy_quantile(data, np.asanyarray(q) / 100.0, dim=dim, **kwargs)
+        return _update_history(res, f"Percentile (q={q})")
 
-        # xarray uses 0-1 for quantile, so divide by 100
-        res = data.quantile(np.asanyarray(q) / 100.0, dim=dim, **kwargs)
+    if hasattr(data, "chunks"):
+        raw = xr.DataArray(data, dims=[f"dim_{i}" for i in range(np.ndim(data))])
+        raw_dim = raw.dims[axis] if axis is not None else (dim if dim in raw.dims else raw.dims[0])
+        res = lazy_quantile(raw, np.asanyarray(q) / 100.0, dim=raw_dim, **kwargs)
         return _update_history(res, f"Percentile (q={q})")
 
     return np.percentile(data, q, axis=axis, **kwargs)
@@ -504,10 +538,7 @@ def peak_timing(
     >>> da = xr.DataArray(np.random.rand(24), coords={"time": times}, dims="time")
     >>> peak_hour = peak_timing(da, dim="time")
     """
-    # Ensure dimension is in a single chunk for Dask-backed arrays
-    data = ensure_single_chunk(data, dim)
-
-    # idxmax returns the coordinate of the maximum
+    # idxmax is a tree reduction in xarray/dask: no single-chunk forcing needed.
     res = data.idxmax(dim=dim)
     return _update_history(res, f"Peak timing along {dim}")
 
@@ -608,7 +639,7 @@ def weighted_spatial_mean(
     # 3. Robust Weight Broadcasting
     # If weights is NumPy, wrap it intelligently based on detected spatial dimensions
     if not isinstance(weights, xr.DataArray):
-        weights_arr = np.asanyarray(weights)
+        weights_arr = weights if hasattr(weights, "chunks") else np.asanyarray(weights)
         spatial_dims = [d for d in [lat_dim, lon_dim] if d in data.dims]
 
         if not spatial_dims:
@@ -710,6 +741,12 @@ def fft_analysis(
     def _fft_wrapper(x: np.ndarray) -> np.ndarray:
         return np.fft.fft(x, axis=-1)
 
+    # Move the FFT axis last so axis=-1 is correct, restore order afterwards.
+    orig_dims = list(data.dims)
+    transposed = bool(orig_dims) and dim != orig_dims[-1]
+    if transposed:
+        data = data.transpose(*[d for d in orig_dims if d != dim], dim)
+
     # Core dimensions for apply_ufunc must be a single chunk if using dask
     data = ensure_single_chunk(data, dim)
 
@@ -721,6 +758,8 @@ def fft_analysis(
         dask="parallelized",
         output_dtypes=[np.complex128],
     )
+    if transposed:
+        res_complex = res_complex.transpose(*orig_dims)
 
     if output == "complex":
         res = res_complex
@@ -783,6 +822,11 @@ def power_spectrum(
     >>> psd = power_spectrum(da, dim="time", fs=10.0)
     """
     from scipy.signal import welch
+
+    # Move the spectral axis last so the wrapper's axis=-1 is correct.
+    orig_dims = list(data.dims)
+    if orig_dims and dim != orig_dims[-1]:
+        data = data.transpose(*[d for d in orig_dims if d != dim], dim)
 
     # Core dimensions for apply_ufunc must be a single chunk if using dask
     data = ensure_single_chunk(data, dim)
@@ -953,28 +997,85 @@ def _rectilinear_bounds(data, coordinate, *, longitude):
         bounds = data[name]
         cell_dim = coordinate.dims[0]
         (vertex_dim,) = (dim for dim in bounds.dims if dim != cell_dim)
-        radians = np.deg2rad(np.asarray(bounds.transpose(cell_dim, vertex_dim)))
+        radians = np.deg2rad(bounds.transpose(cell_dim, vertex_dim).data)
         if radians.shape[1] != 2:
             raise ValueError("Rectilinear cell bounds must have two vertices.")
         if longitude:
             delta = radians[:, 1] - radians[:, 0]
             crosses_seam = (np.abs(delta) > np.pi) & ~np.isclose(np.abs(delta), 2 * np.pi)
-            radians = np.column_stack(
+            radians = np.stack(
                 (
                     radians[:, 0],
                     np.where(crosses_seam, radians[:, 0] + (delta + np.pi) % (2 * np.pi) - np.pi, radians[:, 1]),
-                )
+                ),
+                axis=-1,
             )
         return radians
 
-    centers = np.deg2rad(np.asarray(coordinate))
+    centers = np.deg2rad(coordinate.data)
     if centers.size < 2:
         raise ValueError("Coordinates with a single cell require bounds or native cell areas.")
     if longitude:
-        centers = np.unwrap(centers)
+        _diffs = np.diff(centers)
+        _wrapped = (_diffs + np.pi) % (2 * np.pi) - np.pi
+        centers = np.concatenate([centers[:1], centers[:1] + np.cumsum(_wrapped)])
     midpoints = (centers[1:] + centers[:-1]) * 0.5
     edges = np.concatenate(([2 * centers[0] - midpoints[0]], midpoints, [2 * centers[-1] - midpoints[-1]]))
-    return np.column_stack((edges[:-1], edges[1:]))
+    return np.stack((edges[:-1], edges[1:]), axis=-1)
+
+
+def _gradient_unit(f: xr.DataArray, dim: str) -> xr.DataArray:
+    """``np.gradient`` along ``dim`` with unit spacing, xarray-lazy safe.
+
+    ``np.gradient`` on a DataArray falls back to ``__array__`` and computes
+    Dask-backed fields; this shift-based form preserves np.gradient's
+    edge_order=1 semantics (central interior, one-sided edges) lazily.
+    """
+    n = int(f.sizes[dim])
+    if n < 2:
+        raise ValueError(
+            "Shape of array too small to calculate a numerical gradient, "
+            "at least (edge_order + 1) elements are required."
+        )
+    # Operate on raw data arrays: xarray-level shift/isel arithmetic would
+    # align on auxiliary coordinates and can force their computation.
+    ax = f.get_axis_num(dim)
+    data = f.data
+
+    def _slc(sl):
+        idx = [slice(None)] * data.ndim
+        idx[ax] = sl
+        return tuple(idx)
+
+    grad = (data[_slc(slice(2, None))] - data[_slc(slice(0, -2))]) / 2.0
+    first_edge = data[_slc(slice(1, 2))] - data[_slc(slice(0, 1))]
+    last_edge = data[_slc(slice(-1, None))] - data[_slc(slice(-2, -1))]
+    grad = np.concatenate([first_edge, grad, last_edge], axis=ax)
+    return xr.DataArray(grad, coords=f.coords, dims=f.dims, attrs=f.attrs)
+
+
+def _unwrap_lazy(a: xr.DataArray, dim: str) -> xr.DataArray:
+    """Lazy ``np.unwrap`` along ``dim`` (radians), preserving laziness.
+
+    Operates on raw data arrays: xarray-level arithmetic would align on
+    auxiliary coordinates and can force their computation.
+    """
+    if int(a.sizes[dim]) < 2:
+        return a
+    ax = a.get_axis_num(dim)
+    data = a.data
+
+    def _slc(sl):
+        idx = [slice(None)] * data.ndim
+        idx[ax] = sl
+        return tuple(idx)
+
+    first = data[_slc(slice(0, 1))]
+    diffs = data[_slc(slice(1, None))] - data[_slc(slice(0, -1))]
+    wrapped = (diffs + np.pi) % (2 * np.pi) - np.pi
+    rest = first + np.cumsum(wrapped, axis=ax)
+    out = np.concatenate([first, rest], axis=ax)
+    return xr.DataArray(out, coords=a.coords, dims=a.dims, attrs=a.attrs)
 
 
 def calculate_grid_area(
@@ -1039,16 +1140,15 @@ def calculate_grid_area(
         y_dim, x_dim = lat.dims
         lat_rad = np.deg2rad(lat)
 
-        dlat_dy, dlat_dx = np.gradient(np.deg2rad(lat))
-        longitude = np.deg2rad(np.asarray(lon))
-        dlon_dy = np.gradient(np.unwrap(longitude, axis=0), axis=0)
-        dlon_dx = np.gradient(np.unwrap(longitude, axis=1), axis=1)
+        lon_rad = np.deg2rad(lon)
+        dlat_dy = _gradient_unit(lat_rad, y_dim)
+        dlat_dx = _gradient_unit(lat_rad, x_dim)
+        dlon_dy = _gradient_unit(_unwrap_lazy(lon_rad, y_dim), y_dim)
+        dlon_dx = _gradient_unit(_unwrap_lazy(lon_rad, x_dim), x_dim)
 
         jacobian = np.abs(dlat_dx * dlon_dy - dlat_dy * dlon_dx)
         area = (radius**2) * np.cos(lat_rad) * jacobian
 
-        if isinstance(area, np.ndarray):
-            area = xr.DataArray(area, coords=lat.coords, dims=lat.dims)
         return _update_history(area, "Calculated grid area (curvilinear Jacobian)")
 
     else:
@@ -1098,6 +1198,12 @@ def detrend(
             res = data.map(detrend, method=method, dim=dim)
             return _update_history(res, "Detrended (linear)")
 
+        # Move the detrend axis last so axis=-1 is correct, restore afterwards.
+        orig_dims = list(data.dims)
+        transposed = bool(orig_dims) and dim != orig_dims[-1]
+        if transposed:
+            data = data.transpose(*[d for d in orig_dims if d != dim], dim)
+
         # Core dimensions for apply_ufunc must be a single chunk if using dask
         data = ensure_single_chunk(data, dim)
 
@@ -1111,6 +1217,8 @@ def detrend(
             output_dtypes=[data.dtype],
             keep_attrs=True,
         )
+        if transposed:
+            res = res.transpose(*orig_dims)
         return _update_history(res, "Detrended (linear)")
 
     raise ValueError(f"Unknown detrending method: {method}")

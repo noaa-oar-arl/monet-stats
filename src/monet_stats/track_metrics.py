@@ -7,7 +7,7 @@ from typing import Optional, Union
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _update_history, ensure_single_chunk
+from .utils_stats import _align_mixed_pair, _update_history, ensure_single_chunk
 
 
 def haversine_distance(
@@ -256,12 +256,16 @@ def find_storm_centers(
     # Ensure spatial dimensions are together for the filter
     data = ensure_single_chunk(data, [lat_dim, lon_dim])
 
+    # vectorize=True: the filter must run per 2D (lat, lon) slice. Without
+    # it, scipy filters along every block axis, so results would depend on
+    # loop-dimension chunking (and eagerly filter across time as well).
     res = xr.apply_ufunc(
         _find_centers_np,
         data,
         input_core_dims=[[lat_dim, lon_dim]],
         output_core_dims=[[lat_dim, lon_dim]],
         kwargs={"method": method, "size": window_size, "thresh": threshold},
+        vectorize=True,
         dask="parallelized",
         output_dtypes=[bool],
         keep_attrs=True,
@@ -300,8 +304,8 @@ def find_storm_center(
     xarray.Dataset
         Dataset containing 'lat' and 'lon' coordinates of the storm center.
     """
-    # Ensure spatial dimensions are in a single chunk for idxmin/idxmax
-    data = ensure_single_chunk(data, [lat_dim, lon_dim])
+    # idxmin/idxmax over the stacked pixel dimension is a tree reduction in
+    # xarray/dask: no single-chunk forcing of the spatial dimensions needed.
 
     if method == "min":
         # To find (lat, lon) pair, stack the spatial dimensions
@@ -377,9 +381,14 @@ def translation_speed(
     Union[xr.DataArray, np.ndarray]
         Translation speed in km/h. Returns same length as input, with NaN at the start.
     """
+    lat, lon = _align_mixed_pair(lat, lon)
     if isinstance(lat, xr.DataArray):
         if time is None:
             time = lat[dim]
+        elif not isinstance(time, xr.DataArray):
+            time = xr.DataArray(
+                time if hasattr(time, "chunks") else np.asanyarray(time), dims=lat.dims, coords=lat.coords
+            )
 
         # Use shift to get previous positions
         lat_prev = lat.shift({dim: 1})
@@ -396,8 +405,11 @@ def translation_speed(
             # Assume it's already numeric and in some unit, but better to be safe
             dt_hours = dt
 
-        # Align to original time index to preserve size
-        speed = (dist / dt_hours).reindex_like(lat)
+        # Positional division (dt has n-1 entries); prepend NaN to restore
+        # the original length. Label alignment would fail when the time
+        # labels are absent or offset by the diff.
+        speed_inner = dist.isel({dim: slice(1, None)}) / dt_hours
+        speed = xr.concat([dist.isel({dim: 0}) * np.nan, speed_inner], dim=dim)
         return _update_history(speed, "translation_speed")
 
     # NumPy path
