@@ -59,6 +59,18 @@ from .distribution_metrics import (
     quantile_bias,
 )
 from .efficiency_metrics import MAPE, MASE, NSE, PC, NSElog, NSEm, mNSE, mse_skill_score, rNSE
+from .grouped import (
+    DERIVABLE_METRICS,
+    FIRST_PASS_METRICS,
+    build_composite_label,
+    compute_grouped_metrics,
+    derive_metrics_from_sums,
+    format_lead_day_label,
+    grouped_metrics_dataset,
+    split_composite_label,
+    split_group_dataset,
+    supported_metrics,
+)
 from .error_metrics import (
     COE,
     CORR_INDEX,
@@ -162,6 +174,17 @@ from .utils_stats import (
 )
 
 __all__ = [
+    # grouped (sufficient-statistics reductions over labeled groups)
+    "DERIVABLE_METRICS",
+    "FIRST_PASS_METRICS",
+    "build_composite_label",
+    "compute_grouped_metrics",
+    "derive_metrics_from_sums",
+    "format_lead_day_label",
+    "grouped_metrics_dataset",
+    "split_composite_label",
+    "split_group_dataset",
+    "supported_metrics",
     # analysis
     "resample_data",
     "climatology",
@@ -561,7 +584,7 @@ def stats(
         ds_lazy = _update_history(xr.Dataset(variables), f"Summary statistics (axis={resolved_axis})")
         if lazy:
             return ds_lazy
-        ds_computed = ds_lazy.compute()
+        ds_computed = ds_lazy.compute(scheduler="threads")
 
         results = {}
         for k, v in metrics_lazy.items():
