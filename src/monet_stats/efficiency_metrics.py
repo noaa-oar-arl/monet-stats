@@ -57,6 +57,16 @@ def NSE(
     # Standardize to DataArray if either input is a DataArray (Aero Protocol)
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NSE",), dim=axis, weights=weights, weight_ioa=(weights is not None))[
+                "NSE"
+            ]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "NSE" if weights is None else "Weighted NSE",
+            )
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
         if not isinstance(mod, xr.DataArray):
@@ -231,6 +241,7 @@ def rNSE(
     Examples
     --------
     >>> import numpy as np
+
     >>> from monet_stats.efficiency_metrics import rNSE
     >>> obs = np.array([1, 2, 3, 4])
     >>> mod = np.array([1.1, 2.1, 2.9, 4.1])
@@ -240,6 +251,7 @@ def rNSE(
     epsilon = 1e-8
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
+        # Reference variability includes observations with a missing forecast.
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
         if not isinstance(mod, xr.DataArray):
@@ -327,6 +339,7 @@ def mNSE(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
+        # Reference variability includes observations with a missing forecast.
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
         if not isinstance(mod, xr.DataArray):
@@ -411,6 +424,11 @@ def PC(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) or isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("PC",), dim=axis, pc_tol=tolerance)["PC"]
+            return _update_history(_r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "PC")
         if not isinstance(obs, xr.DataArray):
             obs = xr.DataArray(obs, dims=mod.dims, coords=mod.coords)
         if not isinstance(mod, xr.DataArray):
@@ -439,6 +457,7 @@ def PC(
 
         with np.errstate(divide="ignore", invalid="ignore"):
             result = (correct_sum / total) * 100.0
+
             result = np.where(total == 0, np.nan, result)
 
         return result.item() if np.ndim(result) == 0 else result

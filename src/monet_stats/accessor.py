@@ -2252,6 +2252,7 @@ class MonetDatasetAccessor:
         join: str = "inner",
         metrics: Optional[Iterable[str]] = None,
         lazy: bool = False,
+        approx_quantiles: bool = False,
     ) -> Union[dict, xr.Dataset]:
         """
         Calculate summary statistics for observations and model results.
@@ -2293,6 +2294,7 @@ class MonetDatasetAccessor:
             join=join,
             metrics=metrics,
             lazy=lazy,
+            approx_quantiles=approx_quantiles,
         )
 
     def climatology(self, freq: str = "season", method: str = "mean", dim: str = "time") -> xr.Dataset:

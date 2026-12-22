@@ -535,6 +535,7 @@ def peak_timing(
     >>> import xarray as xr
     >>> import pandas as pd
     >>> times = pd.date_range("2020-01-01", periods=24, freq="h")
+
     >>> da = xr.DataArray(np.random.rand(24), coords={"time": times}, dims="time")
     >>> peak_hour = peak_timing(da, dim="time")
     """
@@ -1021,6 +1022,7 @@ def _rectilinear_bounds(data, coordinate, *, longitude):
         centers = np.concatenate([centers[:1], centers[:1] + np.cumsum(_wrapped)])
     midpoints = (centers[1:] + centers[:-1]) * 0.5
     edges = np.concatenate(([2 * centers[0] - midpoints[0]], midpoints, [2 * centers[-1] - midpoints[-1]]))
+
     return np.stack((edges[:-1], edges[1:]), axis=-1)
 
 
@@ -1198,6 +1200,9 @@ def detrend(
             res = data.map(detrend, method=method, dim=dim)
             return _update_history(res, "Detrended (linear)")
 
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+        from .utils_stats import _is_dask_backed
+
         # Move the detrend axis last so axis=-1 is correct, restore afterwards.
         orig_dims = list(data.dims)
         transposed = bool(orig_dims) and dim != orig_dims[-1]
@@ -1207,6 +1212,30 @@ def detrend(
         # Core dimensions for apply_ufunc must be a single chunk if using dask
         data = ensure_single_chunk(data, dim)
 
+        if has_rust_core():
+            is_d = _is_dask_backed(data)
+
+            def _dt_rust(xb):
+                n_l = xb.shape[-1]
+                o_s = xb.shape[:-1]
+                no = int(np.prod(o_s, dtype=int)) if o_s else 1
+                r = rust_core.detrend_linear_f64(
+                    np.ascontiguousarray(xb, dtype=np.float64).reshape(no, n_l), allow_rayon_in_task(is_d)
+                )
+                return r.reshape(*o_s, n_l)
+
+            res = xr.apply_ufunc(
+                _dt_rust,
+                data,
+                input_core_dims=[[dim]],
+                output_core_dims=[[dim]],
+                dask="parallelized",
+                output_dtypes=[float],
+                keep_attrs=True,
+            )
+            if transposed:
+                res = res.transpose(*orig_dims)
+            return _update_history(res, "Detrended (linear)")
         res = xr.apply_ufunc(
             scipy_detrend,
             data,

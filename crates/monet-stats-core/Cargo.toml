@@ -1,0 +1,11 @@
+[package]
+name = "monet-stats-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust verification, spatial, ensemble, distribution, and bootstrap kernels for monet-stats"
+
+[dependencies]
+bitflags = { workspace = true }
+rayon = { workspace = true }

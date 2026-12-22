@@ -21,6 +21,20 @@ Architect scientific pipelines that balance three competing goals:
 pip install monet-stats
 ```
 
+### Optional Rust companion
+
+The Python package builds with setuptools. For local development, install the Python package and build the matching companion from its project directory.
+
+```bash
+python -m pip install -e '.[test,dask]'
+python -m pip install maturin
+(cd crates/monet-stats-py && maturin develop --release)
+MONET_STATS_ENGINE=rust python -m pytest
+```
+
+Use an active virtual environment for `maturin develop`. A published matching wheel can be installed with `monet-stats[rust]`. The integration candidate defaults to Python. Set `MONET_STATS_ENGINE=rust` to require the companion or `MONET_STATS_ENGINE=auto` to use it when available. Install the same companion on the client and each Dask worker. Dask tasks run native kernels on one thread by default. On dedicated workers, set `MONET_STATS_DASK_RAYON=1` and a suitable `RAYON_NUM_THREADS` value to enable native parallelism.
+
+
 Optional dependencies for Pangeo stack:
 ```bash
 pip install monet-stats[dask,docs,test]

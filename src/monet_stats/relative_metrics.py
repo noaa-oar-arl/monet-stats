@@ -100,6 +100,13 @@ def NMB(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NMB",), dim=axis, weights=weights)["NMB"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "Normalized Mean Bias (NMB)"
+            )
         obs, mod = _finite_pairs(obs, mod)
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -165,6 +172,14 @@ def WDNMB_m(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("WDNMB_M",), dim=axis)["WDNMB_M"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Wind Direction Normalized Mean Bias (WDNMB_m)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -212,6 +227,14 @@ def NMB_ABS(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NMB_ABS",), dim=axis)["NMB_ABS"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Normalized Mean Bias Absolute (NMB_ABS)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -315,6 +338,13 @@ def FB(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("FB",), dim=axis)["FB"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "Fractional Bias (FB)"
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = (((mod - obs) / (mod + obs)).mean(dim=dim) * 2.0) * 100.0
@@ -392,6 +422,14 @@ def WDME_m(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("WDME_M",), dim=axis)["WDME_M"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Wind Direction Mean Gross Error (WDME_m)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = abs(circlebias_m(mod - obs)).mean(dim=dim)
@@ -440,6 +478,14 @@ def WDME(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("WDME",), dim=axis)["WDME"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Wind Direction Mean Gross Error (WDME)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = abs(circlebias(mod - obs)).mean(dim=dim)
@@ -471,6 +517,7 @@ def WDMdnE(
     mod : xarray.DataArray or numpy.ndarray
         Model predicted wind direction values (degrees).
     axis : int or str or None, optional
+
         Axis or dimension along which to compute the statistic.
 
     Returns
@@ -541,6 +588,13 @@ def NME_m(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NME_M",), dim=axis)["NME_M"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "Normalized Mean Error (NME_m)"
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -595,6 +649,14 @@ def NME_m_ABS(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NME_M_ABS",), dim=axis)["NME_M_ABS"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Normalized Mean Error Absolute (NME_m_ABS)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -647,6 +709,13 @@ def NME(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("NME",), dim=axis)["NME"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "Normalized Mean Error (NME)"
+            )
         obs, mod = _finite_pairs(obs, mod)
         valid = obs.notnull() & mod.notnull()
         obs = obs.where(valid)
@@ -750,6 +819,13 @@ def FE(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("FE",), dim=axis)["FE"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r, "Fractional Error (FE)"
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = (abs(mod - obs) / (mod + obs)).mean(dim=dim) * 2.0 * 100.0
@@ -798,6 +874,14 @@ def USUTPB(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("USUTPB",), dim=axis)["USUTPB"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Unpaired Space/Unpaired Time Peak Bias (USUTPB)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = ((mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
@@ -846,6 +930,14 @@ def USUTPE(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("USUTPE",), dim=axis)["USUTPE"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Unpaired Space/Unpaired Time Peak Error (USUTPE)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)) * 100.0
@@ -917,6 +1009,7 @@ def MdnNPB(
     mod : xarray.DataArray or numpy.ndarray
         Model predicted values.
     paxis : int or str
+
         Axis or dimension along which to compute the peak (e.g., time or space).
     axis : int or str or None, optional
         Axis or dimension along which to compute the median of normalized peak bias.
@@ -984,6 +1077,14 @@ def MG(
     obs, mod = _align_mixed_pair(obs, mod)
     epsilon = 1e-10
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("MG",), dim=axis, weights=weights)["MG"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Geometric Mean Bias (MG)" if weights is None else "Weighted Geometric Mean Bias (MG)",
+            )
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
         log_ratio = np.log(xr.where(mod <= 0, epsilon, mod)) - np.log(xr.where(obs <= 0, epsilon, obs))
@@ -1038,6 +1139,14 @@ def VG(
     obs, mod = _align_mixed_pair(obs, mod)
     epsilon = 1e-10
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            _r = execute_plan(obs, mod, metrics=("VG",), dim=axis, weights=weights)["VG"]
+            return _update_history(
+                _r.assign_attrs(obs.attrs) if isinstance(obs, xr.DataArray) else _r,
+                "Geometric Variance (VG)" if weights is None else "Weighted Geometric Variance (VG)",
+            )
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
         log_ratio_sq = (np.log(xr.where(mod <= 0, epsilon, mod)) - np.log(xr.where(obs <= 0, epsilon, obs))) ** 2
@@ -1621,6 +1730,7 @@ def MPE(
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
+
         res = (abs(mod.max(dim=dim) - obs.max(dim=dim)) / obs.max(dim=dim)).mean() * 100.0
         return _update_history(res, "Mean Peak Error (MPE)")
     else:

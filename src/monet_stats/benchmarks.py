@@ -480,3 +480,41 @@ def run_comprehensive_benchmarks() -> None:
 
 if __name__ == "__main__":
     run_comprehensive_benchmarks()
+
+
+def benchmark_mdt_4d_scorecard(
+    shape: Tuple[int, int, int, int] = (16, 8, 240, 360),
+    chunks: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """Benchmark weighted + categorical 4D Dask scorecard representative of NOAA MDT."""
+    import dask.array as da
+
+    from ._verification import _EVENT_SCORES, SUMMARY_METRICS
+
+    chunks = chunks or {"cycle": 4, "lead": 8, "y": 120, "x": 180}
+    c_tup = (chunks["cycle"], chunks["lead"], chunks["y"], chunks["x"])
+    rng = da.random.default_rng(42)
+    obs = xr.DataArray(
+        rng.normal(10.0, 3.0, size=shape, chunks=c_tup).astype(np.float32), dims=("cycle", "lead", "y", "x"), name="Obs"
+    )
+    mod = xr.DataArray(
+        (obs.data + rng.normal(0.2, 1.5, size=shape, chunks=c_tup)).astype(np.float32),
+        dims=("cycle", "lead", "y", "x"),
+        name="Mod",
+    )
+    weights = xr.DataArray(
+        np.cos(np.linspace(-1.0, 1.0, shape[2], dtype=np.float32))[:, None] * np.ones((1, shape[3]), dtype=np.float32),
+        dims=("y", "x"),
+    )
+    ds = xr.Dataset({"Obs": obs, "Mod": mod})
+    stream_metrics = [m for m in SUMMARY_METRICS if m != "MdnB"] + list(_EVENT_SCORES)
+
+    t0 = time.perf_counter()
+
+    lazy_ds = ds.monet_stats.stats(
+        threshold=12.0, dim=("cycle", "y", "x"), weights=weights, metrics=stream_metrics, lazy=True
+    )
+    n_tasks = len(lazy_ds.__dask_graph__())
+    out = lazy_ds.compute()
+    elapsed = time.perf_counter() - t0
+    return {"wall_seconds": elapsed, "dask_tasks": n_tasks, "n_metrics": len(out.data_vars)}

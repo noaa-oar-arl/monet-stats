@@ -1,0 +1,17 @@
+[package]
+name = "monet-stats-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PyO3 0.30 and rust-numpy 0.30 bindings for monet_stats_rust._core"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+monet-stats-core = { path = "../monet-stats-core" }
+pyo3 = { workspace = true }
+numpy = { workspace = true }
+rayon = { workspace = true }

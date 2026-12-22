@@ -244,6 +244,10 @@ def R2(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("R2",), dim=axis)["R2"], "R2")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -261,6 +265,7 @@ def R2(
         from scipy.stats import pearsonr
 
         obs_m = np.ma.masked_invalid(obs)
+
         mod_m = np.ma.masked_invalid(mod)
         common_mask = ~np.ma.getmaskarray(obs_m) & ~np.ma.getmaskarray(mod_m)
         obs_m.mask = ~common_mask
@@ -436,18 +441,72 @@ def _vectorized_regression_stats(
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
-        # Use native Xarray for lazy-friendliness (Aero Protocol)
-        mask = obs.notnull() & mod.notnull()
-        xv = obs.where(mask, 0.0)
-        yv = mod.where(mask, 0.0)
+        if _is_dask_backed(obs) and _is_dask_backed(mod):
+            # One-pass fused partials [n, Σx, Σy, Σxx, Σxy(, Σyy)] replace
+            # five separate reduction trees over the same inputs. Validity
+            # is pairwise notnull, matching the eager path below.
+            dims = [dim] if isinstance(dim, str) else list(dim)
+            noncore = [d for d in obs.dims if d not in dims]
+            if mod.dims != obs.dims:
+                mod = mod.transpose(*obs.dims)
+            order = [*noncore, *dims]
+            o_t = obs.transpose(*order)
+            m_t = mod.transpose(*order)
+            n_non = len(noncore)
+            core_axes = tuple(range(n_non, n_non + len(dims)))
+            coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+            n_part = 6 if mode == "RMSEu" else 5
 
-        n = mask.sum(dim=dim)
-        s_x = xv.sum(dim=dim)
-        s_y = yv.sum(dim=dim)
-        s_xx = (xv * xv).sum(dim=dim)
-        s_xy = (xv * yv).sum(dim=dim)
-        if mode == "RMSEu":
-            s_yy = (yv * yv).sum(dim=dim)
+            def _reg_p(o_blk, m_blk):
+                o = np.asarray(o_blk, dtype=np.float64)
+                m = np.asarray(m_blk, dtype=np.float64)
+                valid = ~np.isnan(o) & ~np.isnan(m)
+                ov = np.where(valid, o, 0.0)
+                mv = np.where(valid, m, 0.0)
+                parts = [
+                    valid.sum(axis=core_axes, keepdims=True).astype(float),
+                    ov.sum(axis=core_axes, keepdims=True),
+                    mv.sum(axis=core_axes, keepdims=True),
+                    (ov * ov).sum(axis=core_axes, keepdims=True),
+                    (ov * mv).sum(axis=core_axes, keepdims=True),
+                ]
+                if mode == "RMSEu":
+                    parts.append((mv * mv).sum(axis=core_axes, keepdims=True))
+                return np.stack(parts, axis=-1).astype(float)
+
+            _out_chunks = tuple(
+                (1,) * len(o_t.chunksizes[d]) if d in dims else tuple(o_t.chunksizes[d]) for d in order
+            ) + ((n_part,),)
+            partials = xr.DataArray(
+                o_t.data.map_blocks(
+                    _reg_p,
+                    m_t.data,
+                    dtype=float,
+                    new_axis=[len(order)],
+                    chunks=_out_chunks,
+                ),
+                dims=[*order, "partial"],
+                coords={**coords, "partial": np.arange(n_part)},
+            ).sum(dims)
+
+            def _part(i):
+                return partials.isel(partial=i).drop_vars("partial", errors="ignore")
+
+            n, s_x, s_y, s_xx, s_xy = _part(0), _part(1), _part(2), _part(3), _part(4)
+            s_yy = _part(5) if mode == "RMSEu" else None
+        else:
+            # Use native Xarray for lazy-friendliness (Aero Protocol)
+            mask = obs.notnull() & mod.notnull()
+            xv = obs.where(mask, 0.0)
+            yv = mod.where(mask, 0.0)
+
+            n = mask.sum(dim=dim)
+            s_x = xv.sum(dim=dim)
+            s_y = yv.sum(dim=dim)
+            s_xx = (xv * xv).sum(dim=dim)
+            s_xy = (xv * yv).sum(dim=dim)
+            if mode == "RMSEu":
+                s_yy = (yv * yv).sum(dim=dim)
 
         with np.errstate(divide="ignore", invalid="ignore"):
             ss_xx = s_xx - (s_x**2) / n
@@ -647,6 +706,10 @@ def d1(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("D1",), dim=axis)["D1"], "d1")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -683,6 +746,7 @@ def E1(
     axis: Optional[Union[int, str, Iterable[Union[int, str]]]] = None,
 ) -> Union[np.number, np.ndarray, xr.DataArray]:
     """
+
     Modified Coefficient of Efficiency (E1).
 
     Typical Use Cases
@@ -716,6 +780,10 @@ def E1(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("E1",), dim=axis)["E1"], "E1")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -790,6 +858,10 @@ def WDIOA_m(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("WDIOA_M",), dim=axis)["WDIOA_M"], "WDIOA_m")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -873,6 +945,10 @@ def WDIOA(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("WDIOA",), dim=axis)["WDIOA"], "WDIOA")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -943,6 +1019,10 @@ def AC(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("AC",), dim=axis)["AC"], "AC")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1120,6 +1200,10 @@ def WDAC(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("WDAC",), dim=axis)["WDAC"], "WDAC")
         obs, mod = xr.align(obs, mod, join="inner")
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1143,6 +1227,7 @@ def WDAC(
             mod_bar_rad = np.ma.mean(mod_rad, axis=axis, keepdims=True)
         else:
             obs_bar_rad = np.ma.mean(obs_rad)
+
             mod_bar_rad = np.ma.mean(mod_rad)
 
         obs_anom = obs_rad - obs_bar_rad
@@ -1200,6 +1285,12 @@ def taylor_skill(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(
+                execute_plan(obs, mod, metrics=("TAYLOR_SKILL",), dim=axis)["TAYLOR_SKILL"], "taylor_skill"
+            )
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1293,6 +1384,10 @@ def KGE(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("KGE",), dim=axis)["KGE"], "KGE")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1370,6 +1465,10 @@ def pearsonr(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("PEARSONR",), dim=axis)["PEARSONR"], "pearsonr")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1495,7 +1594,37 @@ def spearmanr(
             return ranked.reshape(data.shape)
         return rankdata(data, axis=axis, nan_policy="omit")
 
-    # Use apply_ufunc for rankdata to support both NumPy and Xarray/Dask
+    if is_xr:
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+        if has_rust_core():
+            icd = list(obs.dims) if dim is None else ([dim] if isinstance(dim, (str, int)) else list(dim))
+            _warn_if_core_chunk_large(obs, icd)
+            is_d = _is_dask_backed(obs) or _is_dask_backed(mod)
+
+            def _sp_rust(o_b, m_b):
+                c_shape = o_b.shape[-len(icd) :] if icd else (1,)
+                o_shape = o_b.shape[: -len(icd)] if icd else ()
+                n_out = int(np.prod(o_shape, dtype=int)) if o_shape else 1
+                n_c = int(np.prod(c_shape, dtype=int)) if icd else 1
+                r = rust_core.spearman_f64(
+                    np.ascontiguousarray(o_b, dtype=np.float64).reshape(n_out, n_c),
+                    np.ascontiguousarray(m_b, dtype=np.float64).reshape(n_out, n_c),
+                    allow_rayon_in_task(is_d),
+                )
+                return r.reshape(o_shape) if o_shape else np.asarray(r[0])
+
+            res = xr.apply_ufunc(
+                _sp_rust,
+                obs,
+                mod,
+                input_core_dims=[icd, icd],
+                output_core_dims=[[]],
+                dask="parallelized",
+                dask_gufunc_kwargs={"allow_rechunk": True},
+                output_dtypes=[float],
+            )
+            return _update_history(res, "spearmanr")
     if is_xr:
         # If dim is None (global reduction), use all dimensions as core dimensions
         icd = list(obs.dims) if dim is None else ([dim] if isinstance(dim, (str, int)) else list(dim))
@@ -1637,7 +1766,37 @@ def kendalltau(
         return _kendalltau(a_flat[mask], b_flat[mask])[0]
 
     # Use apply_ufunc to eliminate manual loops and support Dask
-    # For both Xarray and NumPy paths, we use apply_ufunc to handle vectorization over axes
+    if is_xr:
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+        if has_rust_core():
+            icd = list(obs.dims) if dim is None else ([dim] if isinstance(dim, (str, int)) else list(dim))
+            _warn_if_core_chunk_large(obs, icd)
+            is_d = _is_dask_backed(obs) or _is_dask_backed(mod)
+
+            def _kt_rust(o_b, m_b):
+                c_shape = o_b.shape[-len(icd) :] if icd else (1,)
+                o_shape = o_b.shape[: -len(icd)] if icd else ()
+                n_out = int(np.prod(o_shape, dtype=int)) if o_shape else 1
+                n_c = int(np.prod(c_shape, dtype=int)) if icd else 1
+                r = rust_core.kendall_tau_f64(
+                    np.ascontiguousarray(o_b, dtype=np.float64).reshape(n_out, n_c),
+                    np.ascontiguousarray(m_b, dtype=np.float64).reshape(n_out, n_c),
+                    allow_rayon_in_task(is_d),
+                )
+                return r.reshape(o_shape) if o_shape else np.asarray(r[0])
+
+            res = xr.apply_ufunc(
+                _kt_rust,
+                obs,
+                mod,
+                input_core_dims=[icd, icd],
+                output_core_dims=[[]],
+                dask="parallelized",
+                dask_gufunc_kwargs={"allow_rechunk": True},
+                output_dtypes=[float],
+            )
+            return _update_history(res, "kendalltau")
     if is_xr:
         # If dim is None (global reduction), use all dimensions as core dimensions
         icd = list(obs.dims) if dim is None else ([dim] if isinstance(dim, (str, int)) else list(dim))
@@ -1733,6 +1892,10 @@ def CCC(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(execute_plan(obs, mod, metrics=("CCC",), dim=axis)["CCC"], "CCC")
         obs, mod = _finite_pairs(obs, mod)
         dim = _resolve_axis_to_dim(obs, axis)
 
@@ -1770,6 +1933,7 @@ def CCC(
             mod_mean_kd = np.nanmean(mod, axis=axis, keepdims=True)
         else:
             obs_mean_kd = obs_mean
+
             mod_mean_kd = mod_mean
         covar = np.nanmean((obs - obs_mean_kd) * (mod - mod_mean_kd), axis=axis)
 

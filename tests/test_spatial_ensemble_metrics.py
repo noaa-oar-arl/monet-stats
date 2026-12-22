@@ -1,21 +1,4 @@
-"""
-Comprehensive test suite for spatial_ensemble_metrics.py module.
-
-Tests all functions in src/monet_stats/spatial_ensemble_metrics.py including:
-- FSS, EDS, CRPS, spread_error, BSS, SAL
-- ensemble_mean, ensemble_std, rank_histogram
-
-Test categories:
-- Perfect agreement tests (should return expected values)
-- Mathematical correctness tests
-- Spatial pattern tests
-- Ensemble statistical tests
-- Edge case tests (NaN, infinity, empty arrays)
-- Error handling tests
-- Xarray compatibility tests
-- Performance tests
-- Property-based tests with Hypothesis
-"""
+"""Tests for spatial ensemble metrics."""
 
 import numpy as np
 import pytest
@@ -24,7 +7,6 @@ from hypothesis import assume, given
 from hypothesis import strategies as st
 from hypothesis.extra.numpy import arrays
 
-# Import all spatial ensemble metrics functions
 from monet_stats.spatial_ensemble_metrics import (
     BSS,
     CRPS,
@@ -33,6 +15,7 @@ from monet_stats.spatial_ensemble_metrics import (
     ensemble_mean,
     ensemble_std,
     rank_histogram,
+    reliability_diagram,
     spread_error,
 )
 from monet_stats.spatial_skill_metrics import FSS
@@ -236,6 +219,7 @@ class TestSpatialEnsembleMetrics:
 
         assert isinstance(S, (float, np.floating)), f"S should be float, got {type(S)}"
         assert isinstance(A, (float, np.floating)), f"A should be float, got {type(A)}"
+
         assert isinstance(L, (float, np.floating)), f"L should be float, got {type(L)}"
 
         # Test perfect agreement
@@ -592,10 +576,6 @@ class TestSpatialEnsembleMetricsEdgeCases:
         assert isinstance(fss_result, (float, np.floating))
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 def test_bss_scores_raw_probabilities_on_common_reference_support():
     obs = xr.DataArray([0.0, 1.0, 1.0], dims="sample")
     prob = xr.DataArray([0.4, 0.6, 0.2], dims="sample")
@@ -610,3 +590,457 @@ def test_member_chunks_and_missing_cases_in_rank_histogram():
     obs = xr.DataArray([2.0, np.nan, 1.0], dims="sample")
     result = rank_histogram(ensemble.chunk(member=1, sample=1), obs, axis="member")
     np.testing.assert_allclose(result.compute(), [0, 0.5, 0.5, 0])
+
+
+# Spatial ensemble vectorized
+
+
+def test_eds_vectorized():
+    # Create synthetic data with a time dimension
+    # (time, space)
+    obs = xr.DataArray(np.array([[1, 0], [1, 1]]), dims=["time", "space"], coords={"time": [0, 1], "space": [0, 1]})
+    mod = xr.DataArray(np.array([[1, 1], [0, 1]]), dims=["time", "space"], coords={"time": [0, 1], "space": [0, 1]})
+
+    # 1. Global reduction
+    res_global = EDS(obs, mod, threshold=0.5)
+    assert res_global.ndim == 0
+
+    # 2. Reduction over space (should have 'time' dimension)
+    res_time = EDS(obs, mod, threshold=0.5, dim="space")
+    assert "time" in res_time.dims
+    assert res_time.shape == (2,)
+
+
+def test_bss_vectorized():
+    # (time, space)
+    obs = xr.DataArray(np.array([[1, 0], [1, 1]]), dims=["time", "space"], coords={"time": [0, 1], "space": [0, 1]})
+    mod = xr.DataArray(
+        np.array([[0.8, 0.2], [0.1, 0.9]]), dims=["time", "space"], coords={"time": [0, 1], "space": [0, 1]}
+    )
+
+    # 1. Global reduction
+    res_global = BSS(obs, mod, threshold=0.5)
+    assert res_global.ndim == 0
+
+    # 2. Reduction over space
+    res_time = BSS(obs, mod, threshold=0.5, dim="space")
+    assert "time" in res_time.dims
+    assert res_time.shape == (2,)
+
+
+def test_spread_error_vectorized():
+    # (ensemble, time, space)
+    ens = xr.DataArray(np.random.rand(5, 10, 10), dims=["ens", "time", "space"])
+    obs = xr.DataArray(np.random.rand(10, 10), dims=["time", "space"])
+
+    # 1. Global reduction
+    # Passing axis as positional should go to 'axis' (ensemble dim)
+    m_spread, m_error = spread_error(ens, obs, "ens")
+    assert m_spread.ndim == 0
+    assert m_error.ndim == 0
+
+    # 2. Reduction over space (should have 'time' dimension)
+    m_spread_t, m_error_t = spread_error(ens, obs, axis="ens", dim="space")
+    assert "time" in m_spread_t.dims
+    assert m_spread_t.shape == (10,)
+
+    assert "time" in m_error_t.dims
+    assert m_error_t.shape == (10,)
+
+
+def test_spread_error_backward_compat():
+    # Mimic the failing CI test
+    obs = np.random.rand(5, 5)
+    ens = np.random.rand(10, 5, 5)
+
+    # In old code, axis=0 meant ensemble axis.
+    # In my new code, axis=0 also means ensemble axis.
+    # And since reduce_axis is None, it should reduce over all other axes.
+    s, e = spread_error(ens, obs, axis=0)
+    assert np.shape(s) == ()
+    assert np.shape(e) == ()
+    assert isinstance(s, float)
+
+
+def test_numpy_paths():
+    obs = np.array([1, 0, 1, 1])
+    mod = np.array([1, 1, 0, 1])
+
+    # EDS
+    res_eds = EDS(obs, mod, threshold=0.5)
+    assert isinstance(res_eds, (float, np.number))
+
+    # BSS
+    res_bss = BSS(obs, mod, threshold=0.5)
+    assert isinstance(res_bss, (float, np.number))
+
+    # spread_error
+    ens = np.random.rand(5, 4)
+    obs_1d = np.random.rand(4)
+    # axis=0 is ensemble dimension. reduce_axis=None means full reduction.
+    m_spread, m_error = spread_error(ens, obs_1d, axis=0)
+    assert isinstance(m_spread, float)
+
+
+# Spatial ensemble
+
+
+def test_sal_numpy_basic():
+    # Simple case: identical fields
+    obs = np.ones((10, 10))
+    mod = np.ones((10, 10))
+    # Add an "object"
+    obs[3:6, 3:6] = 2.0
+    mod[3:6, 3:6] = 2.0
+
+    S, A, L = SAL(obs, mod, threshold=1.5)
+
+    # Perfectly identical fields should have SAL = (0, 0, 0)
+    assert np.isclose(S, 0.0)
+    assert np.isclose(A, 0.0)
+    assert np.isclose(L, 0.0)
+
+
+def test_sal_numpy_amplitude():
+    obs = np.ones((10, 10))
+    mod = np.ones((10, 10)) * 2.0
+
+    S, A, L = SAL(obs, mod)
+
+    # A should be positive since mod > obs
+    # A = 2 * (mean(mod) - mean(obs)) / (mean(mod) + mean(obs))
+    # A = 2 * (2 - 1) / (2 + 1) = 2/3 approx 0.666
+    assert np.isclose(A, 2 / 3)
+    assert np.isclose(S, 0.0)
+    assert np.isclose(L, 0.0)
+
+
+def test_sal_xarray_multidim():
+    # Test vectorization over time dimension
+    times = [0, 1]
+    obs_data = np.zeros((2, 10, 10))
+    mod_data = np.zeros((2, 10, 10))
+
+    # Time 0: identical
+    obs_data[0, 2:4, 2:4] = 1.0
+    mod_data[0, 2:4, 2:4] = 1.0
+
+    # Time 1: mod shifted
+    obs_data[1, 2:4, 2:4] = 1.0
+    mod_data[1, 5:7, 5:7] = 1.0
+
+    obs = xr.DataArray(obs_data, dims=["time", "lat", "lon"], coords={"time": times})
+    mod = xr.DataArray(mod_data, dims=["time", "lat", "lon"], coords={"time": times})
+
+    S, A, L = SAL(obs, mod, threshold=0.5)
+
+    assert isinstance(S, xr.DataArray)
+    assert S.shape == (2,)
+
+    # Time 0: SAL should be 0
+    assert np.isclose(S.values[0], 0.0)
+    assert np.isclose(A.values[0], 0.0)
+    assert np.isclose(L.values[0], 0.0)
+
+    # Time 1: Location should be > 0, A should be 0, S should be 0 (same structure)
+    assert np.isclose(A.values[1], 0.0)
+    assert np.isclose(S.values[1], 0.0)
+    assert L.values[1] > 0.0
+
+    # Check history
+    assert "SAL: Structure component" in S.attrs["history"]
+
+
+def test_sal_dask_lazy():
+    try:
+        import dask.array as da
+    except ImportError:
+        pytest.skip("Dask not installed")
+
+    # This should be lazy for non-spatial dims, but SAL is spatial
+    # Since we use apply_ufunc with lat/lon as core dims,
+    # it will be computed for those dims.
+    # If we had a time dim that was chunked, it would remain lazy.
+
+    obs_3d = xr.DataArray(da.random.random((2, 10, 10), chunks=(1, 10, 10)), dims=["time", "lat", "lon"])
+    mod_3d = xr.DataArray(da.random.random((2, 10, 10), chunks=(1, 10, 10)), dims=["time", "lat", "lon"])
+
+    S, A, L = SAL(obs_3d, mod_3d, threshold=0.5)
+
+    # Check that it is a dask array
+    assert hasattr(S.data, "dask")
+
+    # Compute and check shape
+    s_val = S.compute()
+    assert s_val.shape == (2,)
+
+
+def test_sal_no_objects():
+    obs = np.zeros((10, 10))
+    mod = np.zeros((10, 10))
+
+    # With threshold=0.5, no objects will be found
+    S, A, L = SAL(obs, mod, threshold=0.5)
+
+    assert np.isclose(S, 0.0)
+    assert np.isclose(A, 0.0)
+    assert np.isclose(L, 0.0)
+
+
+# Crps accuracy
+
+
+def test_crps_numpy_benchmarks():
+    """Verify CRPS against manual analytical benchmarks."""
+    # Case 1: ens=[1, 2, 3], obs=2 -> CRPS=2/9
+    ens1 = np.array([[1.0, 2.0, 3.0]]).T
+    obs1 = np.array([2.0])
+    res1 = CRPS(ens1, obs1, axis=0)
+    assert np.allclose(res1, 2 / 9)
+
+    # Case 2: ens=[1, 5], obs=3 -> CRPS=1.0
+    ens2 = np.array([[1.0, 5.0]]).T
+    obs2 = np.array([3.0])
+    res2 = CRPS(ens2, obs2, axis=0)
+    assert np.allclose(res2, 1.0)
+
+
+def test_crps_xarray_integration():
+    """Verify CRPS with xarray.DataArray and dimension handling."""
+    ens = xr.DataArray(
+        np.array([[1, 2, 3], [4, 5, 6]]).T,
+        dims=["member", "site"],
+        coords={"member": [1, 2, 3], "site": ["A", "B"]},
+        name="forecast",
+    )
+    obs = xr.DataArray(np.array([2, 5]), dims=["site"], coords={"site": ["A", "B"]}, name="observation")
+
+    # Reduction over 'member' dimension
+    res = CRPS(ens, obs, axis="member")
+
+    assert isinstance(res, xr.DataArray)
+    assert res.dims == ("site",)
+    assert np.allclose(res.sel(site="A"), 2 / 9)
+    assert np.allclose(res.sel(site="B"), 2 / 9)
+    assert "history" in res.attrs
+    assert "Continuous Ranked Probability Score (CRPS)" in res.attrs["history"]
+
+
+def test_crps_dask_laziness():
+    """Verify CRPS remains lazy with Dask-backed arrays."""
+    try:
+        import dask.array as da
+    except ImportError:
+        pytest.skip("Dask not installed")
+
+    ens = xr.DataArray(da.from_array(np.random.rand(10, 100), chunks=(10, 10)), dims=["member", "time"])
+    obs = xr.DataArray(da.from_array(np.random.rand(100), chunks=(10,)), dims=["time"])
+
+    res = CRPS(ens, obs, axis="member")
+
+    # Check if the result is still a dask array
+    assert hasattr(res.data, "chunks")
+
+    # Compute and verify
+    computed = res.compute()
+    assert isinstance(computed.data, np.ndarray)
+    assert computed.shape == (100,)
+
+
+def test_crps_empty_ensemble():
+    """Verify CRPS handles empty ensembles gracefully."""
+    ens = np.array([]).reshape(0, 5)
+    obs = np.array([1, 2, 3, 4, 5])
+    res = CRPS(ens, obs, axis=0)
+    assert np.all(np.isnan(res))
+
+
+def test_fair_crps_and_reference_skill():
+    from monet_stats import CRPSS
+
+    ensemble = xr.DataArray([[0.0, 0.0], [2.0, 2.0]], dims=("member", "case"))
+    obs = xr.DataArray([1.0, 1.0], dims="case")
+    ref = xr.DataArray([[2.0, 2.0], [2.0, 2.0]], dims=("member", "case"))
+    np.testing.assert_allclose(CRPS(ensemble, obs, axis="member", fair=True), [0, 0])
+    assert CRPSS(ensemble, obs, ref, dim="case", fair=True, weights=[1, 2]).item() == pytest.approx(1.0)
+    assert np.isnan(CRPS(ensemble.isel(member=slice(1)), obs, axis="member", fair=True)).all()
+
+
+def test_spread_rmse_uses_common_support():
+    from monet_stats import spread_rmse
+
+    ens = xr.DataArray([[0.0, 0.0, 99.0], [2.0, 4.0, np.nan]], dims=("member", "case"))
+    obs = xr.DataArray([0.0, 0.0, 0.0], dims="case")
+    result = spread_rmse(ens, obs, dim="case")
+    np.testing.assert_allclose([result.spread, result.rmse], np.sqrt([2.5, 2.5]))
+    assert result.paired_count.item() == 2
+
+
+def test_chunked_member_axis_ensemble_accessor_scores():
+    pytest.importorskip("dask.array")
+    ens = xr.DataArray([[0.0, 2.0], [2.0, 4.0]], dims=("member", "case")).chunk(member=1, case=1)
+    obs = xr.DataArray([1.0, 3.0], dims="case").chunk(case=2)
+    score = ens.monet_stats.crps(obs, dim="member", fair=True)
+    np.testing.assert_allclose(score.compute(), 0)
+    skill = ens.monet_stats.crpss(obs, obs + 1, dim="case", fair=True)
+    np.testing.assert_allclose(skill.compute(), 1)
+    spread = ens.monet_stats.spread_rmse(obs, dim="case")
+    np.testing.assert_allclose(spread.compute().spread, 1)
+
+
+# Reliability
+
+
+def test_reliability_numpy():
+    obs = np.array([0, 1, 0, 1, 0])
+    mod_prob = np.array([0.1, 0.9, 0.2, 0.8, 0.3])
+    res = reliability_diagram(obs, mod_prob, n_bins=2)
+    assert len(res["forecast_prob"]) == 2
+    # First bin (0-0.5) has probs [0.1, 0.2, 0.3] and obs [0, 0, 0] -> freq 0
+    assert np.isclose(res["observed_freq"][0], 0.0)
+    # Second bin (0.5-1.0) has probs [0.9, 0.8] and obs [1, 1] -> freq 1
+    assert np.isclose(res["observed_freq"][1], 1.0)
+
+
+def test_reliability_xarray():
+    obs = xr.DataArray([0, 1, 0, 1, 0], dims="x")
+    mod_prob = xr.DataArray([0.1, 0.9, 0.2, 0.8, 0.3], dims="x")
+    # Test with dim
+    res = reliability_diagram(obs, mod_prob, n_bins=2, dim="x")
+    assert "bin" in res.coords
+    assert np.isclose(res["observed_freq"].isel(bin=0), 0.0)
+    assert np.isclose(res["observed_freq"].isel(bin=1), 1.0)
+
+    # Test without dim (all)
+    res_all = reliability_diagram(obs, mod_prob, n_bins=2)
+    assert "bin" in res_all.coords
+    assert np.isclose(res_all["observed_freq"].isel(bin=0), 0.0)
+    assert np.isclose(res_all["observed_freq"].isel(bin=1), 1.0)
+
+
+def test_probability_scores_exclude_missing_observations():
+    obs = xr.DataArray([0.0, 1.0, np.nan], dims="sample")
+
+    mod = xr.DataArray([0.4, 0.6, 0.2], dims="sample")
+    result = reliability_diagram(obs, mod, n_bins=2)
+    np.testing.assert_array_equal(result.bin_counts, [1, 1])
+    np.testing.assert_allclose(result.observed_freq, [0, 1])
+
+
+def test_chunked_reliability_uses_mergeable_bin_sums():
+    import pytest
+
+    pytest.importorskip("dask.array")
+    obs = xr.DataArray([[0.0, 1.0, np.nan, 1.0], [0.0, 1.0, 0.0, 1.0]], dims=("lead", "time"))
+    prob = xr.DataArray([[0.0, 1.0, 0.2, 0.7], [0.2, 0.7, 0.4, 0.5]], dims=("lead", "time"))
+    desired = reliability_diagram(obs, prob, n_bins=2, dim="time")
+    actual = reliability_diagram(obs.chunk(time=2), prob.chunk(time=2), n_bins=2, dim="time")
+    assert all("rechunk-merge" not in layer for layer in actual.__dask_graph__().layers)
+    xr.testing.assert_allclose(actual.compute(), desired)
+
+
+# Aero ensemble
+
+try:
+    import dask.array as da
+
+    HAS_DASK = True
+except ImportError:
+    HAS_DASK = False
+
+
+def test_eds_numpy():
+    obs = np.array([0, 1, 0, 1])
+    mod = np.array([0, 1, 1, 0])
+    # hits=1, n_obs=2, n_mod=2, n=4
+    # p=0.5, q=0.5, hits/n=0.25
+    # EDS = log(0.25) / log(0.5*0.5) = log(0.25) / log(0.25) = 1.0
+    res = EDS(obs, mod, threshold=0.5)
+    assert np.isclose(res, 1.0)
+
+
+def test_eds_xarray_dask():
+    if not HAS_DASK:
+        pytest.skip("Dask not installed")
+    obs = xr.DataArray(da.from_array([0, 1, 0, 1], chunks=2), dims="x")
+    mod = xr.DataArray(da.from_array([0, 1, 1, 0], chunks=2), dims="x")
+    res = EDS(obs, mod, threshold=0.5)
+    assert isinstance(res.data, da.Array)
+    assert np.isclose(res.compute(), 1.0)
+    assert "history" in res.attrs
+
+
+def test_crps_numpy():
+    ens = np.array([[1, 2], [2, 3], [3, 4]])
+    obs = np.array([2, 3])
+    # ens_sorted (axis 0): [[1, 2], [2, 3], [3, 4]]
+    # n=3
+    # cdf_ens: [1/3, 2/3, 3/3]
+    # For obs=2: cdf_obs = [0, 1, 1] (is 1, 2, 3 >= 2?) -> [0, 1, 1]
+    # (1/3-0)^2 + (2/3-1)^2 + (3/3-1)^2 = 1/9 + 1/9 + 0 = 2/9
+    # Same for obs=3: cdf_obs = [0, 0, 1] (is 2, 3, 4 >= 3?) -> [0, 1, 1] Wait.
+    # ens_sorted for second col: [2, 3, 4]. Is [2, 3, 4] >= 3? -> [False, True, True] -> [0, 1, 1]
+    # (1/3-0)^2 + (2/3-1)^2 + (3/3-1)^2 = 2/9
+    res = CRPS(ens, obs, axis=0)
+    assert np.allclose(res, [2 / 9, 2 / 9])
+
+
+def test_crps_xarray_dask():
+    if not HAS_DASK:
+        pytest.skip("Dask not installed")
+    ens = xr.DataArray(da.from_array([[1, 2], [2, 3], [3, 4]], chunks=(2, 2)), dims=("member", "x"))
+    obs = xr.DataArray(da.from_array([2, 3], chunks=2), dims="x")
+    res = CRPS(ens, obs, axis="member")
+    assert isinstance(res.data, da.Array)
+    assert np.allclose(res.compute(), [2 / 9, 2 / 9])
+    assert "history" in res.attrs
+
+
+def test_bss_numpy():
+    obs = np.array([0, 1, 1, 0])
+    mod = np.array([0.2, 0.8, 0.9, 0.3])
+    # Brier error is the mean squared error of the raw probabilities.
+    res = BSS(obs, mod, threshold=0.5)
+    np.testing.assert_allclose(res, 0.82)
+
+
+def test_sal_numpy():
+    obs = np.zeros((10, 10))
+    obs[2:5, 2:5] = 1.0
+    mod = np.zeros((10, 10))
+    mod[2:5, 3:6] = 1.0
+    # Should be similar but shifted
+    s, a, location_score = SAL(obs, mod, threshold=0.5)
+    assert np.isclose(a, 0.0)
+    assert np.isclose(s, 0.0)
+    assert location_score > 0
+
+
+def test_ensemble_mean_std_xarray():
+    ens = xr.DataArray(np.random.rand(3, 10, 10), dims=("member", "x", "y"))
+    m = ensemble_mean(ens, axis="member")
+    s = ensemble_std(ens, axis="member")
+    assert m.dims == ("x", "y")
+    assert s.dims == ("x", "y")
+    assert "history" in m.attrs
+    assert "history" in s.attrs
+
+
+def test_rank_histogram_xarray():
+    ens = xr.DataArray(np.array([[1, 5], [2, 6], [3, 7]]), dims=("member", "x"))
+    obs = xr.DataArray(np.array([2, 6.5]), dims="x")
+    # The first case splits between ranks 1 and 2. The second is rank 2.
+    res = rank_histogram(ens, obs, axis="member")
+    assert res.dims == ("rank",)
+    assert np.allclose(res.values, [0, 0.5, 1.5, 0])
+    assert "history" in res.attrs
+
+
+def test_spread_error_xarray():
+    ens = xr.DataArray(np.random.rand(5, 10, 10), dims=("member", "x", "y"))
+    obs = xr.DataArray(np.random.rand(10, 10), dims=("x", "y"))
+    m_spread, m_error = spread_error(ens, obs, axis="member")
+    assert isinstance(m_spread, xr.DataArray)
+    assert isinstance(m_error, xr.DataArray)
+    assert "history" in m_spread.attrs
+    assert "history" in m_error.attrs

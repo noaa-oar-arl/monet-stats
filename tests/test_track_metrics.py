@@ -150,10 +150,26 @@ def test_find_storm_center_lazy():
 
     da = xr.DataArray(da_dask.from_array(data, chunks=5), coords={"lat": lats, "lon": lons}, dims=["lat", "lon"])
     center = find_storm_center(da)
-    # result of stack/idxmin on dask might be lazy
+    assert isinstance(center.lat.data, da_dask.Array)
+    assert isinstance(center.lon.data, da_dask.Array)
     res = center.compute()
     assert res.lat == 15
     assert res.lon == 105
+
+
+@pytest.mark.parametrize("method,extreme", [("min", np.inf), ("max", -np.inf)])
+def test_find_storm_center_preserves_infinite_extrema(method, extreme):
+    pytest.importorskip("dask.array")
+    fields = xr.DataArray(
+        [[[np.nan, extreme], [extreme, extreme]], [[np.nan, np.nan], [np.nan, np.nan]]],
+        dims=("time", "lat", "lon"),
+        coords={"lat": [12, 13], "lon": [101, 102]},
+    ).chunk({"time": 1, "lat": 1, "lon": 1})
+
+    result = find_storm_center(fields, method=method).compute()
+
+    np.testing.assert_allclose(result.lat, [12, np.nan])
+    np.testing.assert_allclose(result.lon, [102, np.nan])
 
 
 def test_find_storm_centers():

@@ -57,6 +57,7 @@ from .distribution_metrics import (
     SinkhornDistance,
     WassersteinDistance,
     quantile_bias,
+    streaming_quantile_metric,
 )
 from .efficiency_metrics import MAPE, MASE, NSE, PC, NSElog, NSEm, mNSE, mse_skill_score, rNSE
 from .error_metrics import (
@@ -104,6 +105,18 @@ from .error_metrics import (
     WDMdnB,
     bias_fraction,
     vector_rmse,
+)
+from .grouped import (
+    DERIVABLE_METRICS,
+    FIRST_PASS_METRICS,
+    build_composite_label,
+    compute_grouped_metrics,
+    derive_metrics_from_sums,
+    format_lead_day_label,
+    grouped_metrics_dataset,
+    split_composite_label,
+    split_group_dataset,
+    supported_metrics,
 )
 from .performance import (
     apply_lazy_threshold,
@@ -162,6 +175,17 @@ from .utils_stats import (
 )
 
 __all__ = [
+    # grouped (sufficient-statistics reductions over labeled groups)
+    "DERIVABLE_METRICS",
+    "FIRST_PASS_METRICS",
+    "build_composite_label",
+    "compute_grouped_metrics",
+    "derive_metrics_from_sums",
+    "format_lead_day_label",
+    "grouped_metrics_dataset",
+    "split_composite_label",
+    "split_group_dataset",
+    "supported_metrics",
     # analysis
     "resample_data",
     "climatology",
@@ -289,6 +313,7 @@ __all__ = [
     "anomaly_correlation",
     "mse_skill_score",
     "quantile_bias",
+    "streaming_quantile_metric",
     "CRPSS",
     "spread_rmse",
     "vector_rmse",
@@ -358,6 +383,7 @@ def stats(
     join: str = "inner",
     metrics: Optional[Iterable[str]] = None,
     lazy: bool = False,
+    approx_quantiles: bool = False,
 ) -> Union[Dict[str, Any], xr.Dataset]:
     """
     Calculate summary statistics for observations and model results (Aero Protocol).
@@ -391,6 +417,7 @@ def stats(
         For xarray inputs, this uses `xr.DataArray.weighted()`. For pandas/numpy,
         it uses `np.ma.average()`.
     join : {"inner", "exact"}, optional
+
         Coordinate alignment policy for xarray inputs.
     metrics : iterable of str, optional
         Select built-in xarray scores by name. None preserves the default bundle.
@@ -440,8 +467,8 @@ def stats(
     0.06666666666666665
     """
     if isinstance(data, pd.DataFrame):
-        if lazy or metrics is not None or join != "inner":
-            raise ValueError("lazy, metrics, and join options require xarray inputs.")
+        if lazy or approx_quantiles or metrics is not None or join != "inner":
+            raise ValueError("lazy, approx_quantiles, metrics, and join options require xarray inputs.")
         keep = np.ones(len(data), dtype=bool)
         if minval is not None:
             keep &= (data[obs_name] >= minval).fillna(False).to_numpy(dtype=bool)
@@ -543,12 +570,18 @@ def stats(
             threshold=threshold,
             metrics=metrics,
             defaults=SUMMARY_METRICS,
+            approx_quantiles=approx_quantiles,
             minval=minval,
             maxval=maxval,
         )
 
         # Include plugins (lazy evaluation)
         if plugins:
+            from .utils_stats import _prepare_pairs as _pp_plug
+
+            obs, mod, _, _, _ = _pp_plug(
+                data[obs_name], data[mod_name], join=join, weights=weights, minval=minval, maxval=maxval
+            )
             for p_name in plugins:
                 try:
                     metrics_lazy[p_name] = plugin_manager.compute_metric(p_name, obs, mod, axis=axis)
@@ -561,7 +594,9 @@ def stats(
         ds_lazy = _update_history(xr.Dataset(variables), f"Summary statistics (axis={resolved_axis})")
         if lazy:
             return ds_lazy
-        ds_computed = ds_lazy.compute()
+        from ._engine.runtime import smart_compute
+
+        ds_computed = smart_compute(ds_lazy)
 
         results = {}
         for k, v in metrics_lazy.items():

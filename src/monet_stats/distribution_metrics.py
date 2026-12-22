@@ -8,6 +8,7 @@ import numpy as np
 import xarray as xr
 from scipy.stats import energy_distance, entropy, wasserstein_distance
 
+from ._engine.runtime import has_rust_core as _hrc
 from .utils_stats import _align_mixed_pair, _is_dask_backed, _resolve_axis_to_dim, _update_history, ensure_single_chunk
 
 
@@ -22,7 +23,7 @@ def _block_rows(blk: np.ndarray, perm: list, n_noncore: int):
 # Blocks with at least this many slice rows use the vectorized (flat
 # bincount) histogram kernel; smaller blocks keep the per-row loop, which
 # is faster there and avoids large temporary index arrays.
-_VEC_ROW_THRESHOLD = 256
+_VEC_ROW_THRESHOLD = 0 if _hrc() else 256
 
 
 def _bin_index(rows: np.ndarray, lo: np.ndarray, hi: np.ndarray, bins: int):
@@ -64,6 +65,16 @@ def _effective_edges(lo: np.ndarray, hi: np.ndarray):
 
 
 def _hist_rows_vec(rows: np.ndarray, lo: np.ndarray, hi: np.ndarray, bins: int) -> np.ndarray:
+    from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+    if has_rust_core():
+        return rust_core.hist1d_f64(
+            np.ascontiguousarray(rows, dtype=np.float64),
+            np.ascontiguousarray(lo, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(hi, dtype=np.float64).reshape(-1),
+            int(bins),
+            allow_rayon_in_task(True),
+        )
     """Vectorized per-row 1D histogram counts for a (rows × core) block."""
     idx, valid = _bin_index(rows, lo, hi, bins)
     flat = (np.arange(rows.shape[0])[:, None] * bins + idx)[valid]
@@ -71,6 +82,19 @@ def _hist_rows_vec(rows: np.ndarray, lo: np.ndarray, hi: np.ndarray, bins: int) 
 
 
 def _hist2_rows_vec(orows, mrows, lo_o, hi_o, lo_m, hi_m, bins: int) -> np.ndarray:
+    from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+    if has_rust_core():
+        return rust_core.hist2d_f64(
+            np.ascontiguousarray(orows, dtype=np.float64),
+            np.ascontiguousarray(mrows, dtype=np.float64),
+            np.ascontiguousarray(lo_o, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(hi_o, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(lo_m, dtype=np.float64).reshape(-1),
+            np.ascontiguousarray(hi_m, dtype=np.float64).reshape(-1),
+            int(bins),
+            allow_rayon_in_task(True),
+        )
     """Vectorized per-row joint 2D histogram counts for a block."""
     idx_o, valid_o = _bin_index(orows, lo_o, hi_o, bins)
     idx_m, valid_m = _bin_index(mrows, lo_m, hi_m, bins)
@@ -164,6 +188,7 @@ def _chunked_histograms(obs, mod, core_dims, bins, bin_range, joint=False, paire
             mmin = np.where(vm.any(axis=1), np.where(vm, m_rows, np.inf).min(axis=1), np.nan)
             mmax = np.where(vm.any(axis=1), np.where(vm, m_rows, -np.inf).max(axis=1), np.nan)
             partial = np.stack([omin, omax, mmin, mmax], axis=-1)
+
             return partial.reshape(*o.shape[:n_noncore], *([1] * n_core), 4)
 
         range_partials_da = o_t.data.map_blocks(
@@ -528,6 +553,32 @@ def WassersteinDistance(
         # Ensure core dimensions are single-chunked for apply_ufunc
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+        if has_rust_core():
+            is_d = _is_dask_backed(obs) or _is_dask_backed(mod)
+
+            def _rust_dist(ob, mb):
+                c_s = ob.shape[-len(core_dims) :] if core_dims else (1,)
+                o_s = ob.shape[: -len(core_dims)] if core_dims else ()
+                no = int(np.prod(o_s, dtype=int)) if o_s else 1
+                nc = int(np.prod(c_s, dtype=int)) if core_dims else 1
+                o2 = np.ascontiguousarray(ob, dtype=np.float64).reshape(no, nc)
+                m2 = np.ascontiguousarray(mb, dtype=np.float64).reshape(no, nc)
+                par = allow_rayon_in_task(is_d)
+                r = rust_core.cdf_distance_f64(o2, m2, False, par)
+                return r.reshape(o_s) if o_s else np.asarray(r[0])
+
+            res = xr.apply_ufunc(
+                _rust_dist,
+                obs,
+                mod,
+                input_core_dims=[core_dims, core_dims],
+                output_core_dims=[[]],
+                dask="parallelized",
+                output_dtypes=[float],
+            )
+            return _update_history(res, "Wasserstein Distance")
 
         res = xr.apply_ufunc(
             _wasserstein_numpy,
@@ -576,6 +627,7 @@ def KLDivergence(
         Observed values (Reference distribution).
     mod : xarray.DataArray or numpy.ndarray
         Model or predicted values (Approximating distribution).
+
     bins : int, optional
         Number of bins for estimating the PDF, by default 100.
     bin_range : tuple, optional
@@ -824,6 +876,7 @@ def EnergyDistance(
     equality of distributions.
 
     Typical Use Cases
+
     -----------------
     - Measuring distance between two multi-dimensional distributions.
     - Robust alternative to Wasserstein distance.
@@ -872,6 +925,32 @@ def EnergyDistance(
 
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+        if has_rust_core():
+            is_d = _is_dask_backed(obs) or _is_dask_backed(mod)
+
+            def _rust_dist(ob, mb):
+                c_s = ob.shape[-len(core_dims) :] if core_dims else (1,)
+                o_s = ob.shape[: -len(core_dims)] if core_dims else ()
+                no = int(np.prod(o_s, dtype=int)) if o_s else 1
+                nc = int(np.prod(c_s, dtype=int)) if core_dims else 1
+                o2 = np.ascontiguousarray(ob, dtype=np.float64).reshape(no, nc)
+                m2 = np.ascontiguousarray(mb, dtype=np.float64).reshape(no, nc)
+                par = allow_rayon_in_task(is_d)
+                r = rust_core.cdf_distance_f64(o2, m2, True, par)
+                return r.reshape(o_s) if o_s else np.asarray(r[0])
+
+            res = xr.apply_ufunc(
+                _rust_dist,
+                obs,
+                mod,
+                input_core_dims=[core_dims, core_dims],
+                output_core_dims=[[]],
+                dask="parallelized",
+                output_dtypes=[float],
+            )
+            return _update_history(res, "Energy Distance")
 
         res = xr.apply_ufunc(
             _energy_numpy,
@@ -988,6 +1067,32 @@ def SinkhornDistance(
 
         obs = ensure_single_chunk(obs, core_dims)
         mod = ensure_single_chunk(mod, core_dims)
+        from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+        if has_rust_core():
+            is_d = _is_dask_backed(obs) or _is_dask_backed(mod)
+
+            def _rust_dist(ob, mb):
+                c_s = ob.shape[-len(core_dims) :] if core_dims else (1,)
+                o_s = ob.shape[: -len(core_dims)] if core_dims else ()
+                no = int(np.prod(o_s, dtype=int)) if o_s else 1
+                nc = int(np.prod(c_s, dtype=int)) if core_dims else 1
+                o2 = np.ascontiguousarray(ob, dtype=np.float64).reshape(no, nc)
+                m2 = np.ascontiguousarray(mb, dtype=np.float64).reshape(no, nc)
+                par = allow_rayon_in_task(is_d)
+                r = rust_core.sinkhorn_f64(o2, m2, float(epsilon), int(max_iter), par)
+                return r.reshape(o_s) if o_s else np.asarray(r[0])
+
+            res = xr.apply_ufunc(
+                _rust_dist,
+                obs,
+                mod,
+                input_core_dims=[core_dims, core_dims],
+                output_core_dims=[[]],
+                dask="parallelized",
+                output_dtypes=[float],
+            )
+            return _update_history(res, "Sinkhorn Distance")
 
         res = xr.apply_ufunc(
             _sinkhorn_numpy,
@@ -1026,6 +1131,7 @@ def MutualInformation(
 ) -> Union[xr.DataArray, np.ndarray, float]:
     """
     Compute the Mutual Information (MI) (Aero Protocol).
+
 
     Mutual Information quantifies the amount of information obtained about one
     variable through observing the other. Unlike Pearson correlation, it captures
@@ -1176,3 +1282,150 @@ def quantile_bias(obs: xr.DataArray, mod: xr.DataArray, *, q=0.5, dim=None) -> x
     mod = ensure_single_chunk(mod, dims)
     result = mod.quantile(q, dim=dims, skipna=True) - obs.quantile(q, dim=dims, skipna=True)
     return _update_history(result, "Quantile bias")
+
+
+def streaming_quantile_metric(
+    obs: xr.DataArray,
+    mod: xr.DataArray,
+    *,
+    q: float | list[float] = 0.5,
+    mode: int = 0,
+    dim=None,
+    label: str = "Streaming DDSketch Quantile",
+) -> xr.DataArray:
+    """Estimate nearest-rank quantiles for magnitudes up to 1e9.
+
+    The sketch uses 0.5% relative accuracy and rounds magnitudes below 1e-9 to zero.
+    """
+    from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+    native = has_rust_core()
+    half_bins = 4146
+    gamma = (1 + 0.005) / (1 - 0.005)
+    if mode not in range(5):
+        raise ValueError("Quantile mode must be between 0 and 4.")
+
+    def map_sketch(ob, mb, parallel):
+        if native:
+            return rust_core.ddsketch_map_f64(ob, mb, mode, parallel)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            delta = mb - ob
+            values = (delta, abs(delta), delta / ob, abs(delta) / ob, ob)[mode]
+        valid = np.isfinite(ob)
+        if mode != 4:
+            valid &= np.isfinite(mb)
+        if mode in (2, 3):
+            valid &= ob != 0
+        output = np.zeros((values.shape[0], 2 * half_bins + 1))
+        for row, (samples, mask) in enumerate(zip(values, valid, strict=True)):
+            samples = samples[mask]
+            magnitude = abs(samples)
+            if np.any(magnitude > 1e9):
+                raise ValueError("Streaming quantile magnitude exceeds 1e9.")
+            nonzero = magnitude >= 1e-9
+            keys = np.ceil(np.log(magnitude[nonzero] / 1e-9) / np.log(gamma)).astype(int)
+            keys = half_bins + np.sign(samples[nonzero]).astype(int) * (1 + keys)
+            output[row] = np.bincount(keys, minlength=2 * half_bins + 1)
+            output[row, half_bins] = np.count_nonzero(~nonzero)
+        return output
+
+    def finish_sketch(sketch, quantiles):
+        if native:
+            return rust_core.ddsketch_quantiles(sketch, quantiles)
+        result = np.full((sketch.shape[0], quantiles.size), np.nan)
+        for row, counts in enumerate(sketch):
+            cumulative = np.cumsum(counts)
+            if cumulative[-1] > 0:
+                locations = np.searchsorted(cumulative, np.maximum(1, quantiles * cumulative[-1]))
+                signed = locations - half_bins
+                result[row] = np.sign(signed) * 1e-9 * gamma ** (abs(signed) - 1) * 2 / (1 + gamma)
+        return result
+
+    obs, mod = xr.align(obs, mod, join="inner", copy=False)
+    obs, mod = xr.broadcast(obs, mod)
+    rdim = _resolve_axis_to_dim(obs, dim)
+    core_dims = list(obs.dims) if rdim is None else ([rdim] if isinstance(rdim, str) else list(rdim))
+    noncore = [d for d in obs.dims if d not in core_dims]
+    order = [*noncore, *core_dims]
+    o_t, m_t = obs.transpose(*order), mod.transpose(*order)
+    n_non, n_core = len(noncore), len(core_dims)
+    n_sk = rust_core.ddsketch_num_slots() if native else 2 * half_bins + 1
+    q_arr = np.atleast_1d(np.asarray(q, dtype=np.float64)).reshape(-1)
+    if not np.all((q_arr >= 0) & (q_arr <= 1)):
+        raise ValueError("Quantiles must be in [0, 1].")
+    scalar_q = np.isscalar(q)
+    coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+
+    if _is_dask_backed(o_t) or _is_dask_backed(m_t):
+        import dask.array as da
+
+        o_t, m_t = _align_mixed_pair(o_t, m_t)
+        d_ind = tuple(range(n_non + n_core))
+
+        c_ind = tuple(range(n_non, n_non + n_core))
+
+        def _sk_map(ob, mb):
+            nb_s = ob.shape[:n_non]
+            no = int(np.prod(nb_s, dtype=int)) if n_non else 1
+            nc = int(np.prod(ob.shape[n_non:], dtype=int)) if n_core else 1
+            sk = map_sketch(
+                np.ascontiguousarray(ob, dtype=np.float64).reshape(no, nc),
+                np.ascontiguousarray(mb, dtype=np.float64).reshape(no, nc),
+                allow_rayon_in_task(True),
+            )
+            return sk.reshape(*nb_s, *([1] * n_core), n_sk)
+
+        sk_sum = da.blockwise(
+            _sk_map,
+            (*d_ind, n_non + n_core),
+            o_t.data,
+            d_ind,
+            m_t.data,
+            d_ind,
+            adjust_chunks={ax: 1 for ax in c_ind},
+            new_axes={n_non + n_core: n_sk},
+            align_arrays=True,
+            concatenate=True,
+            dtype=np.float64,
+            meta=np.empty(0, dtype=np.float64),
+        ).sum(axis=c_ind)
+
+        def _sk_fin(skb):
+            nb_s = skb.shape[:-1]
+            no = int(np.prod(nb_s, dtype=int)) if nb_s else 1
+            qv = finish_sketch(np.ascontiguousarray(skb, dtype=np.float64).reshape(no, n_sk), q_arr)
+            return qv.reshape(nb_s) if scalar_q else qv.reshape(*nb_s, q_arr.size)
+
+        non_ind = tuple(range(n_non))
+        out_ind = non_ind if scalar_q else (*non_ind, n_non)
+        new_ax = {} if scalar_q else {n_non: q_arr.size}
+        res_da = da.blockwise(
+            _sk_fin,
+            out_ind,
+            sk_sum,
+            (*non_ind, n_non + 1),
+            new_axes=new_ax,
+            concatenate=True,
+            dtype=np.float64,
+            meta=np.empty(0, dtype=np.float64),
+        )
+        out_dims = noncore if scalar_q else [*noncore, "quantile"]
+        if not scalar_q:
+            coords = {**coords, "quantile": q_arr}
+        return _update_history(xr.DataArray(res_da, dims=out_dims, coords=coords), label)
+
+    nb_s = tuple(o_t.sizes[d] for d in noncore)
+    no = int(np.prod(nb_s, dtype=int)) if n_non else 1
+    nc = int(np.prod([o_t.sizes[d] for d in core_dims], dtype=int)) if n_core else 1
+    sk = map_sketch(
+        np.ascontiguousarray(o_t.values, dtype=np.float64).reshape(no, nc),
+        np.ascontiguousarray(m_t.values, dtype=np.float64).reshape(no, nc),
+        True,
+    )
+    qv = finish_sketch(sk, q_arr)
+    if scalar_q:
+        return _update_history(xr.DataArray(qv.reshape(nb_s), dims=noncore, coords=coords), label)
+    return _update_history(
+        xr.DataArray(qv.reshape(*nb_s, q_arr.size), dims=[*noncore, "quantile"], coords={**coords, "quantile": q_arr}),
+        label,
+    )

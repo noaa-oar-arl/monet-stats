@@ -74,9 +74,8 @@ Mixed inputs are fine for shape-matching pairs: pairing a lazy DataArray
 with an ndarray (or vice versa) wraps the ndarray with the DataArray's
 dims/coords and stays on the lazy path instead of materializing (ensemble
 metrics require an integer `axis` for the ndarray-ensemble direction).
-(`find_storm_center` — singular — is a tree reduction over the stacked
-spatial axis and needs no single chunk, but it computes its index
-reduction at call time to return concrete center coordinates.)
+`find_storm_center` uses tree reductions over the stacked spatial axis
+and returns lazy coordinates for Dask inputs.
 
 ## Rules of thumb
 

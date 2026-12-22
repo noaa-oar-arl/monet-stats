@@ -270,7 +270,7 @@ def parallel_compute(
 
     chunks = "auto" if data_arr.ndim > 1 else chunk_size
     result = func(da.from_array(data_arr, chunks=chunks), axis=axis)
-    return result.compute() if hasattr(result, "compute") else result
+    return result.compute(scheduler="threads") if hasattr(result, "compute") else result
 
 
 def optimize_for_size(

@@ -264,6 +264,13 @@ def VETS(
     """
     obs, mod = _align_mixed_pair(obs, mod)
     if isinstance(obs, xr.DataArray) and isinstance(mod, xr.DataArray):
+        from ._engine import execute_plan, has_rust_core
+
+        if has_rust_core():
+            return _update_history(
+                execute_plan(obs, mod, metrics=("VETS",), dim=dim if dim is not None else axis)["VETS"],
+                "Volumetric Equitable Threat Score (VETS)",
+            )
         obs, mod = xr.align(obs, mod, join="inner")
 
         # Resolve reduction dimensions
@@ -335,6 +342,21 @@ def multiscale_fss(
     if {"window", "threshold"} & (set(obs.dims) | set(mod.dims)):
         raise ValueError("The 'window' and 'threshold' dimensions are reserved for the result.")
     spatial_dims = [dim] if isinstance(dim, str) else list(dim)
+    from ._engine.runtime import has_rust_core
+
+    if has_rust_core() and len(spatial_dims) == 2 and boundary in ("valid", "periodic") and 0 < min_coverage <= 1:
+        return _update_history(
+            _fss_2d_rust_dispatch(
+                obs,
+                mod,
+                spatial_dims=spatial_dims,
+                windows=windows,
+                thresholds=thresholds,
+                boundary=boundary,
+                min_coverage=min_coverage,
+            ),
+            "Multiscale FSS",
+        )
     threshold = xr.DataArray(thresholds, coords={"threshold": thresholds}, dims="threshold")
     scores = [
         FSS(
@@ -349,3 +371,166 @@ def multiscale_fss(
         for size in windows
     ]
     return _update_history(xr.concat(scores, dim=xr.IndexVariable("window", windows)), "Multiscale FSS")
+
+
+def _fss_2d_rust_dispatch(
+    obs: xr.DataArray,
+    mod: xr.DataArray,
+    *,
+    spatial_dims: list[str],
+    windows: list[int],
+    thresholds: list[float],
+    boundary: str | None,
+    min_coverage: float,
+) -> xr.DataArray:
+    """Single-halo 2D integral-image FSS across all windows and thresholds via monet_stats._core."""
+    from ._engine.runtime import allow_rayon_in_task, rust_core
+
+    obs, mod = xr.align(obs, mod, join="inner", copy=False)
+    obs, mod = xr.broadcast(obs, mod)
+    y_dim, x_dim = spatial_dims
+    noncore = [d for d in obs.dims if d not in spatial_dims]
+    order = [*noncore, y_dim, x_dim]
+    o_t = obs.transpose(*order)
+    m_t = mod.transpose(*order)
+
+    win_arr = np.asarray(windows, dtype=np.uintp)
+    thr_arr = np.asarray(thresholds, dtype=np.float64)
+    require_full = boundary is not None
+    eff_cov = 1.0 / max(1, max(windows) ** 2) if boundary is None else float(min_coverage)
+    is_periodic = boundary == "periodic"
+    pad = int(max(w // 2 for w in windows))
+    n_non = len(noncore)
+    is_dask = _is_dask_backed(o_t) or _is_dask_backed(m_t)
+
+    if is_dask:
+        import dask.array as da
+
+        o_t, m_t = _align_mixed_pair(o_t, m_t)
+        rechunk_map = {}
+        for sdim in (y_dim, x_dim):
+            if pad > 0 and min(o_t.chunksizes[sdim]) < pad:
+                rechunk_map[sdim] = max(pad, min(o_t.sizes[sdim], max(o_t.chunksizes[sdim])))
+        if rechunk_map:
+            o_t = o_t.chunk(rechunk_map)
+            m_t = m_t.chunk({d: o_t.chunksizes[d] for d in order})
+
+        use_f32 = o_t.dtype == np.float32 and m_t.dtype == np.float32
+        dt = np.float32 if use_f32 else np.float64
+        y_ax, x_ax = n_non, n_non + 1
+        if pad > 0:
+            depth = {ax: (pad if ax in (y_ax, x_ax) else 0) for ax in range(o_t.ndim)}
+            bnd = {ax: ("periodic" if (ax == x_ax and is_periodic) else np.nan) for ax in range(o_t.ndim)}
+            o_ov = da.overlap.overlap(o_t.astype(dt).data, depth=depth, boundary=bnd)
+            m_ov = da.overlap.overlap(m_t.astype(dt).data, depth=depth, boundary=bnd)
+            yd_ov = da.overlap.overlap(
+                da.ones(o_t.sizes[y_dim], chunks=o_t.chunksizes[y_dim], dtype=bool), depth={0: pad}, boundary=False
+            )
+            xd_ov = da.overlap.overlap(
+                da.ones(o_t.sizes[x_dim], chunks=o_t.chunksizes[x_dim], dtype=bool),
+                depth={0: pad},
+                boundary=("periodic" if is_periodic else False),
+            )
+        else:
+            o_ov, m_ov = o_t.astype(dt).data, m_t.astype(dt).data
+            yd_ov = da.ones(o_t.sizes[y_dim], chunks=o_t.chunksizes[y_dim], dtype=bool)
+            xd_ov = da.ones(o_t.sizes[x_dim], chunks=o_t.chunksizes[x_dim], dtype=bool)
+
+        def _fss_blk(ob, mb, ydb, xdb):
+            nb_s = ob.shape[:n_non]
+            n_out = int(np.prod(nb_s, dtype=int)) if n_non else 1
+            ny_p, nx_p = ob.shape[n_non], ob.shape[n_non + 1]
+            fn = rust_core.fss_multiscale_f32 if use_f32 else rust_core.fss_multiscale_f64
+            part = fn(
+                np.ascontiguousarray(ob, dtype=dt).reshape(n_out, ny_p, nx_p),
+                np.ascontiguousarray(mb, dtype=dt).reshape(n_out, ny_p, nx_p),
+                np.ascontiguousarray(ydb, dtype=bool).reshape(-1),
+                np.ascontiguousarray(xdb, dtype=bool).reshape(-1),
+                win_arr,
+                thr_arr,
+                eff_cov,
+                require_full,
+                pad,
+                pad,
+                allow_rayon_in_task(True),
+            )
+            return part.reshape(*nb_s, 1, 1, win_arr.size, thr_arr.size, 7)
+
+        d_ind = tuple(range(n_non + 2))
+        w_ax, t_ax, p_ax = n_non + 2, n_non + 3, n_non + 4
+        partials = da.blockwise(
+            _fss_blk,
+            (*d_ind, w_ax, t_ax, p_ax),
+            o_ov,
+            d_ind,
+            m_ov,
+            d_ind,
+            yd_ov,
+            (y_ax,),
+            xd_ov,
+            (x_ax,),
+            adjust_chunks={y_ax: 1, x_ax: 1},
+            new_axes={w_ax: win_arr.size, t_ax: thr_arr.size, p_ax: 7},
+            align_arrays=True,
+            concatenate=True,
+            dtype=np.float64,
+        ).sum(axis=(y_ax, x_ax))
+        coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+        tot = xr.DataArray(
+            partials,
+            dims=[*noncore, "window", "threshold", "_p"],
+            coords={**coords, "window": windows, "threshold": thresholds},
+        )
+    else:
+        nb_s = tuple(o_t.sizes[d] for d in noncore)
+        n_out = int(np.prod(nb_s, dtype=int)) if n_non else 1
+        ny, nx = o_t.sizes[y_dim], o_t.sizes[x_dim]
+        use_f32 = o_t.dtype == np.float32 and m_t.dtype == np.float32
+        dt = np.float32 if use_f32 else np.float64
+        o_3d = np.ascontiguousarray(o_t.values, dtype=dt).reshape(n_out, ny, nx)
+        m_3d = np.ascontiguousarray(m_t.values, dtype=dt).reshape(n_out, ny, nx)
+
+        if pad > 0 and is_periodic:
+            o_pad = np.pad(
+                np.pad(o_3d, ((0, 0), (pad, pad), (0, 0)), constant_values=np.nan),
+                ((0, 0), (0, 0), (pad, pad)),
+                mode="wrap",
+            )
+            m_pad = np.pad(
+                np.pad(m_3d, ((0, 0), (pad, pad), (0, 0)), constant_values=np.nan),
+                ((0, 0), (0, 0), (pad, pad)),
+                mode="wrap",
+            )
+            yd = np.concatenate([np.zeros(pad, bool), np.ones(ny, bool), np.zeros(pad, bool)])
+            xd = np.ones(nx + 2 * pad, dtype=bool)
+            py_sz, px_sz = pad, pad
+        elif pad > 0:
+            o_pad = np.pad(o_3d, ((0, 0), (pad, pad), (pad, pad)), constant_values=np.nan)
+            m_pad = np.pad(m_3d, ((0, 0), (pad, pad), (pad, pad)), constant_values=np.nan)
+            yd = np.concatenate([np.zeros(pad, bool), np.ones(ny, bool), np.zeros(pad, bool)])
+            xd = np.concatenate([np.zeros(pad, bool), np.ones(nx, bool), np.zeros(pad, bool)])
+            py_sz, px_sz = pad, pad
+        else:
+            o_pad, m_pad = o_3d, m_3d
+            yd, xd = np.ones(ny, bool), np.ones(nx, bool)
+            py_sz = px_sz = 0
+
+        fn = rust_core.fss_multiscale_f32 if use_f32 else rust_core.fss_multiscale_f64
+        part = fn(o_pad, m_pad, yd, xd, win_arr, thr_arr, eff_cov, require_full, py_sz, px_sz, True)
+        coords = {d: o_t.coords[d] for d in noncore if d in o_t.coords}
+        tot = xr.DataArray(
+            part.reshape(*nb_s, win_arr.size, thr_arr.size, 7),
+            dims=[*noncore, "window", "threshold", "_p"],
+            coords={**coords, "window": windows, "threshold": thresholds},
+        )
+
+    n_both = tot.isel(_p=0, drop=True)
+    diff2 = tot.isel(_p=1, drop=True)
+    both2 = tot.isel(_p=6, drop=True)
+    if boundary is None:
+        res = xr.where(both2 == 0, 1.0, 1.0 - diff2 / both2).where(n_both > 0)
+    else:
+        num = diff2.where(n_both > 0)
+        den = both2.where((n_both > 0) & (both2 > 0))
+        res = 1.0 - num / den
+    return res.transpose("window", *noncore, "threshold")

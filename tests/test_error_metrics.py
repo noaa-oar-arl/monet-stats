@@ -1,9 +1,4 @@
-"""
-Tests for error_metrics.py module.
-
-This module tests error-based statistical metrics including
-MAE, RMSE, MB, STDO, STDP, and other error statistics.
-"""
+"""Tests for error metrics."""
 
 import numpy as np
 import pytest
@@ -14,18 +9,25 @@ from hypothesis import strategies as st
 from monet_stats.error_metrics import (
     COE,
     CORR_INDEX,
+    CRMSE,
     LOG_ERROR,
     MAE,
+    MAPE,
+    MASE,
     MB,
     MNB,
     MNE,
     MO,
+    MP,
     NMSE,
+    NO,
     NOP,
     NP,
     NRMSE,
+    NSC,
     RM,
     RMSE,
+    RMSPE,
     STDO,
     STDP,
     VOLUMETRIC_ERROR,
@@ -34,13 +36,16 @@ from monet_stats.error_metrics import (
     MAE_m,
     MAE_norm,
     MAPE_mod,
+    MAPEm,
     MASE_mod,
+    MASEm,
     MdnB,
     MdnNB,
     MdnNE,
     MdnO,
     MdnP,
     MedAE,
+    MedAE_m,
     NMdnGE,
     NSE_alpha,
     NSE_beta,
@@ -50,6 +55,8 @@ from monet_stats.error_metrics import (
     WDMB_m,
     WDMdnB,
     bias_fraction,
+    sMAPE,
+    sMAPEm,
 )
 
 from .test_utils import TestDataGenerator
@@ -220,6 +227,7 @@ class TestErrorMetrics:
     def test_edge_case_single_element(self):
         """Test behavior with single element arrays."""
         result = MAE(np.array([1.0]), np.array([1.0]))
+
         assert result == 0.0, "Single perfect match should give MAE=0.0"
 
         result = MB(np.array([1.0]), np.array([2.0]))
@@ -605,3 +613,574 @@ def test_vector_rmse_is_rotation_invariant():
     rotated = xr.concat([-errors.isel(component=1), errors.isel(component=0)], dim="component")
     assert vector_rmse(observed, predicted, dim="case").item() == pytest.approx(5 / np.sqrt(2))
     assert vector_rmse(xr.zeros_like(rotated), rotated, dim="case").item() == pytest.approx(5 / np.sqrt(2))
+
+
+# Error metrics additional
+
+#!/usr/bin/env python3
+
+
+class TestBasicErrorMetrics:
+    """Test basic error metrics functions."""
+
+    def test_stdo_basic(self):
+        """Test STDO with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = STDO(obs, mod)
+        expected = np.std(obs - mod)
+        assert np.isclose(result, expected)
+
+    def test_stdp_basic(self):
+        """Test STDP with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = STDP(obs, mod)
+        expected = np.std(mod - obs)
+        assert np.isclose(result, expected)
+
+    def test_mnb_basic(self):
+        """Test MNB with basic numpy arrays."""
+        obs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        mod = np.array([11.0, 22.0, 28.0, 43.0, 55.0])
+        result = MNB(obs, mod)
+        expected = np.ma.masked_invalid((mod - obs) / obs).mean() * 100.0
+        assert np.isclose(result, expected)
+
+    def test_mne_basic(self):
+        """Test MNE with basic numpy arrays."""
+        obs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        mod = np.array([11.0, 22.0, 28.0, 43.0, 55.0])
+        result = MNE(obs, mod)
+        expected = np.ma.masked_invalid(np.ma.abs(mod - obs) / obs).mean() * 100.0
+        assert np.isclose(result, expected)
+
+
+class TestMedianErrorMetrics:
+    """Test median-based error metrics functions."""
+
+    def test_mdnb_basic(self):
+        """Test MdnNB with basic numpy arrays."""
+        obs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        mod = np.array([11.0, 22.0, 28.0, 43.0, 55.0])
+        result = MdnNB(obs, mod)
+        expected = np.ma.median(np.ma.masked_invalid((mod - obs) / obs), axis=None) * 100.0
+
+        assert np.isclose(result, expected)
+
+    def test_mdne_basic(self):
+        """Test MdnNE with basic numpy arrays."""
+        obs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        mod = np.array([11.0, 22.0, 28.0, 43.0, 55.0])
+        result = MdnNE(obs, mod)
+        expected = np.ma.median(np.ma.masked_invalid(np.ma.abs(mod - obs) / obs), axis=None) * 100.0
+        assert np.isclose(result, expected)
+
+    def test_nmdnge_basic(self):
+        """Test NMdnGE with basic numpy arrays."""
+        obs = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
+        mod = np.array([11.0, 22.0, 28.0, 43.0, 55.0])
+        result = NMdnGE(obs, mod)
+        expected = (
+            np.ma.masked_invalid(np.ma.median(np.ma.abs(mod - obs), axis=None) / np.ma.mean(obs, axis=None)) * 100.0
+        )
+        assert np.isclose(result, expected)
+
+
+class TestCountMetrics:
+    """Test observation/prediction count metrics."""
+
+    def test_no_basic(self):
+        """Test NO with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = NO(obs, mod)
+        assert result == 5
+
+    def test_nop_basic(self):
+        """Test NOP with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = NOP(obs, mod)
+        assert result == 5
+
+    def test_np_basic(self):
+        """Test NP with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = NP(obs, mod)
+        assert result == 5
+
+
+class TestMeanMedianErrorMetrics:
+    """Test mean and median error metrics."""
+
+    def test_mo_basic(self):
+        """Test MO with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = MO(obs, mod)
+        expected = np.mean(mod - obs)  # MO computes mod - obs
+        assert np.isclose(result, expected)
+
+    def test_mp_basic(self):
+        """Test MP with basic numpy arrays."""
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        result = MP(obs, mod)
+        expected = np.mean(mod)
+        assert np.isclose(result, expected)
+
+    def test_mdno_basic(self):
+        """Test MdnO with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = MdnO(obs, mod)
+        expected = np.median(mod - obs)  # MdnO computes mod - obs
+        assert np.isclose(result, expected)
+
+    def test_mdnp_basic(self):
+        """Test MdnP with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = MdnP(obs, mod)
+        expected = np.median(mod - obs)
+        assert np.isclose(result, expected)
+
+
+class TestRootErrorMetrics:
+    """Test root error metrics."""
+
+    def test_rm_basic(self):
+        """Test RM with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = RM(obs, mod)
+        expected = np.sqrt(np.mean((obs - mod) ** 2))
+        assert np.isclose(result, expected)
+
+    def test_rmdn_basic(self):
+        """Test RMdn with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = RMdn(obs, mod)
+        expected = np.sqrt(np.median((obs - mod) ** 2))
+        assert np.isclose(result, expected)
+
+
+class TestBiasMetrics:
+    """Test bias metrics."""
+
+    def test_mb_basic(self):
+        """Test MB with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = MB(obs, mod)
+        expected = np.ma.mean(mod - obs)  # MB computes mod - obs
+        assert np.isclose(result, expected)
+
+    def test_mdnb_basic(self):
+        """Test MdnB with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1, 5.1])
+        result = MdnB(obs, mod)
+        expected = np.ma.median(mod - obs)  # MdnB computes mod - obs
+        assert np.isclose(result, expected)
+
+
+class TestWindDirectionMetrics:
+    """Test wind direction metrics."""
+
+    def test_wdmb_m_basic(self):
+        """Test WDMB_m with basic numpy arrays."""
+        obs = np.array([0.0, 90.0, 180.0, 270.0, 360.0])
+        mod = np.array([10.0, 100.0, 190.0, 280.0, 370.0])
+        result = WDMB_m(obs, mod)
+        assert isinstance(result, (float, np.floating))
+        assert not np.isnan(result)
+
+    def test_wdmb_basic(self):
+        """Test WDMB with basic numpy arrays."""
+        obs = np.array([0.0, 90.0, 180.0, 270.0, 360.0])
+        mod = np.array([10.0, 100.0, 190.0, 280.0, 370.0])
+        result = WDMB(obs, mod)
+        assert isinstance(result, (float, np.floating))
+        assert not np.isnan(result)
+
+    def test_wdmnnb_basic(self):
+        """Test WDMdnB with basic numpy arrays."""
+        obs = np.array([0.0, 90.0, 180.0, 270.0, 360.0])
+        mod = np.array([10.0, 100.0, 190.0, 280.0, 370.0])
+        result = WDMdnB(obs, mod)
+        assert isinstance(result, (float, np.floating))
+        assert not np.isnan(result)
+
+
+class TestAbsoluteErrorMetrics:
+    """Test absolute error metrics."""
+
+    def test_mae_basic(self):
+        """Test MAE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MAE(obs, mod)
+        expected = 0.6666666666666666
+        assert np.isclose(result, expected)
+
+    def test_medae_basic(self):
+        """Test MedAE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MedAE(obs, mod)
+        expected = 1.0
+        assert np.isclose(result, expected)
+
+
+class TestPercentageErrorMetrics:
+    """Test percentage-based error metrics."""
+
+    def test_crmse_basic(self):
+        """Test CRMSE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = CRMSE(obs, mod)
+        expected = 0.4714045207910317
+        assert np.isclose(result, expected, rtol=1e-9)
+
+    def test_mape_basic(self):
+        """Test MAPE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MAPE(obs, mod)
+        # Calculate expected value: 100 * |mod-obs| / |obs| then mean
+        expected = (100 * np.ma.abs(mod - obs) / np.ma.abs(obs)).mean()
+        assert np.isclose(result, expected)
+
+    def test_smape_basic(self):
+        """Test sMAPE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = sMAPE(obs, mod)
+        # Calculate expected value: 200 * |mod-obs| / (|mod| + |obs|) then mean
+        expected = (200 * np.ma.abs(mod - obs) / (np.ma.abs(mod) + np.ma.abs(obs))).mean()
+        assert np.isclose(result, expected, rtol=1e-9)
+
+
+class TestNormalizedErrorMetrics:
+    """Test normalized error metrics."""
+
+    def test_nrmse_basic(self):
+        """Test NRMSE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([2.0, 2.0, 2.0, 2.0])
+        result = NRMSE(obs, mod)
+        # Calculate expected value: RMSE / (max(obs) - min(obs))
+        rmse = np.ma.sqrt(np.ma.mean((mod - obs) ** 2))
+        obs_range = np.ma.max(obs) - np.ma.min(obs)
+        expected = rmse / obs_range
+        assert np.isclose(result, expected, rtol=1e-9)
+
+    def test_mase_basic(self):
+        """Test MASE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1])
+        result = MASE(obs, mod)
+        expected = 0.1
+        assert np.isclose(result, expected)
+
+    def test_masem_basic(self):
+        """Test MASEm with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([1.1, 2.1, 3.1, 4.1])
+        result = MASEm(obs, mod)
+        expected = 0.1
+        assert np.isclose(result, expected)
+
+    def test_rmspe_basic(self):
+        """Test RMSPE with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = RMSPE(obs, mod)
+        # Calculate expected value: 100 * sqrt(mean((mod-obs)/obs)^2)
+        expected = 100 * np.ma.sqrt(np.ma.mean(((mod - obs) / obs) ** 2))
+        assert np.isclose(result, expected)
+
+
+class TestRobustErrorMetrics:
+    """Test robust error metrics."""
+
+    def test_mape_m_basic(self):
+        """Test MAPEm with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MAPEm(obs, mod)
+        # Calculate expected value: 100 * mean(|mod-obs| / |obs|)
+
+        expected = 100 * np.ma.mean(np.ma.abs((mod - obs) / obs))
+        assert np.isclose(result, expected)
+
+    def test_smape_m_basic(self):
+        """Test sMAPEm with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = sMAPEm(obs, mod)
+        # Calculate expected value: 200 * mean(|mod-obs| / (|mod| + |obs|))
+        expected = 200 * np.ma.mean(np.ma.abs(mod - obs) / (np.ma.abs(mod) + np.ma.abs(obs)))
+        assert np.isclose(result, expected, rtol=1e-9)
+
+    def test_nsc_basic(self):
+        """Test NSC with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([2.0, 2.0, 2.0, 2.0])
+        result = NSC(obs, mod)
+        # Calculate expected value: 1 - sum((obs-mod)^2) / sum((obs-mean(obs))^2)
+        obs_mean = np.mean(obs)
+        numerator = np.sum((obs - mod) ** 2)
+        denominator = np.sum((obs - obs_mean) ** 2)
+        expected = 1.0 - (numerator / denominator)
+        assert np.isclose(result, expected, rtol=1e-4)
+
+
+class TestNSEComponents:
+    """Test NSE decomposition components."""
+
+    def test_nse_alpha_basic(self):
+        """Test NSE_alpha with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([2.0, 2.0, 2.0, 2.0])
+        result = NSE_alpha(obs, mod)
+        expected = 0.0
+        assert np.isclose(result, expected)
+
+    def test_nse_beta_basic(self):
+        """Test NSE_beta with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0, 4.0])
+        mod = np.array([2.0, 2.0, 2.0, 2.0])
+        result = NSE_beta(obs, mod)
+        # Calculate expected value: mean(mod) / mean(obs)
+        expected = np.mean(mod) / np.mean(obs)
+        assert np.isclose(result, expected)
+
+
+class TestRobustAbsoluteErrorMetrics:
+    """Test robust absolute error metrics."""
+
+    def test_mae_m_basic(self):
+        """Test MAE_m with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MAE_m(obs, mod)
+        expected = 0.66666666
+        assert np.isclose(result, expected, rtol=1e-6)
+
+    def test_medae_m_basic(self):
+        """Test MedAE_m with basic numpy arrays."""
+        obs = np.array([1.0, 2.0, 3.0])
+        mod = np.array([2.0, 2.0, 4.0])
+        result = MedAE_m(obs, mod)
+        expected = 1.0
+        assert np.isclose(result, expected)
+
+
+# Coe metric
+
+
+def test_coe_numpy_basic():
+    """Test COE with simple numpy arrays."""
+    obs = np.zeros((5, 5))
+    obs[2, 2] = 1.0  # Centroid at (2, 2)
+    mod = np.zeros((5, 5))
+    mod[3, 3] = 1.0  # Centroid at (3, 3)
+
+    # Distance between (2, 2) and (3, 3) is sqrt(1^2 + 1^2) = sqrt(2)
+    res = COE(obs, mod)
+    assert np.isclose(res, np.sqrt(2))
+
+
+def test_coe_numpy_multi_peak():
+    """Test COE with multiple peaks in numpy arrays."""
+    obs = np.zeros((5, 5))
+    obs[0, 0] = 1.0
+    obs[4, 4] = 1.0  # Centroid at (2, 2)
+
+    mod = np.zeros((5, 5))
+    mod[1, 1] = 1.0
+    mod[3, 3] = 1.0  # Centroid at (2, 2)
+
+    res = COE(obs, mod)
+    assert np.isclose(res, 0.0)
+
+
+def test_coe_xarray_basic():
+    """Test COE with xarray DataArrays using dimension indices."""
+    obs = xr.DataArray(np.zeros((5, 5)), dims=("y", "x"))
+    obs.values[2, 2] = 1.0
+    mod = xr.DataArray(np.zeros((5, 5)), dims=("y", "x"))
+    mod.values[3, 3] = 1.0
+
+    res = COE(obs, mod)
+    assert np.isclose(res, np.sqrt(2))
+    assert "history" in res.attrs
+
+
+def test_coe_xarray_coords():
+    """Test COE with xarray DataArrays using explicit coordinates."""
+    lats = np.array([10, 20, 30, 40, 50])
+    lons = np.array([100, 110, 120, 130, 140])
+
+    obs = xr.DataArray(np.zeros((5, 5)), coords={"lat": lats, "lon": lons}, dims=("lat", "lon"))
+    obs.loc[30, 120] = 1.0  # Centroid at (30, 120)
+
+    mod = xr.DataArray(np.zeros((5, 5)), coords={"lat": lats, "lon": lons}, dims=("lat", "lon"))
+    mod.loc[40, 130] = 1.0  # Centroid at (40, 130)
+
+    # Distance between (30, 120) and (40, 130) is sqrt(10^2 + 10^2) = sqrt(200) approx 14.14
+    res = COE(obs, mod)
+    assert np.isclose(res, np.sqrt(200))
+
+
+def test_coe_lazy_dask():
+    """Test COE with Dask-backed xarray arrays to ensure laziness."""
+    pytest.importorskip("dask")
+    import dask.array as da
+
+    obs_data = da.zeros((10, 10), chunks=(5, 5))
+    obs_data[2, 2] = 1.0
+    obs = xr.DataArray(obs_data, dims=("y", "x"))
+
+    mod_data = da.zeros((10, 10), chunks=(5, 5))
+    mod_data[4, 4] = 1.0
+    mod = xr.DataArray(mod_data, dims=("y", "x"))
+
+    res = COE(obs, mod)
+
+    # Check if result is still lazy (has dask graph)
+    assert hasattr(res.data, "dask")
+
+    # Compute and verify
+    computed_res = res.compute()
+    assert np.isclose(computed_res, np.sqrt(8))
+
+
+def test_coe_zero_sum():
+    """Test COE with zero-sum fields."""
+    obs = np.zeros((5, 5))
+    mod = np.zeros((5, 5))
+
+    # Should not crash and return 0
+    res = COE(obs, mod)
+    assert np.isclose(res, 0.0)
+
+
+# Median metrics aero
+
+try:
+    import dask  # noqa: F401
+
+    HAS_DASK = True
+except ImportError:
+    HAS_DASK = False
+
+
+@pytest.mark.parametrize(
+    "metric_func, name",
+    [
+        (MdnNB, "MdnNB"),
+        (MdnNE, "MdnNE"),
+        (NMdnGE, "NMdnGE"),
+        (MdnO, "MdnO"),
+        (MdnP, "MdnP"),
+        (RMdn, "RMdn"),
+        (MdnB, "MdnB"),
+        (WDMdnB, "WDMdnB"),
+        (MedAE, "MedAE"),
+    ],
+)
+def test_median_metrics_aero_protocol(metric_func, name):
+    """
+    Verify median-based metrics follow Aero Protocol:
+    1. Backend agnostic (NumPy/Dask).
+    2. Lazy preservation for Dask.
+    3. Correctness (Eager vs Lazy identity).
+    4. Provenance tracking.
+    """
+    # Setup data
+    # Use values that avoid edges for wind direction and zero for denominators
+    obs_data = np.random.uniform(10, 50, (10, 10))
+    mod_data = obs_data + np.random.normal(0, 1, (10, 10))
+
+    obs = xr.DataArray(obs_data, dims=["x", "y"], name="obs", attrs={"units": "ug/m3"})
+    mod = xr.DataArray(mod_data, dims=["x", "y"], name="mod", attrs={"units": "ug/m3"})
+
+    # 1. Eager Execution (NumPy)
+    res_eager = metric_func(obs, mod)
+    assert isinstance(res_eager, (xr.DataArray, np.number, float))
+
+    # 2. Lazy Execution (Dask)
+    if HAS_DASK:
+        # Intentionally chunk along the potential reduction dimensions to force rechunking
+        obs_lazy = obs.chunk({"x": 5, "y": 5})
+        mod_lazy = mod.chunk({"x": 5, "y": 5})
+
+        res_lazy = metric_func(obs_lazy, mod_lazy)
+
+        # Verify Laziness: Result should still be Dask-backed if reduction didn't consume all dims
+        # Or even if it did, Xarray's quantile returns a DataArray with dask backend if input was dask
+        assert hasattr(res_lazy.data, "chunks"), f"{name} lost laziness"
+
+        # 3. Correctness: Eager and Lazy results must be identical
+        np.testing.assert_allclose(res_eager, res_lazy.compute(), err_msg=f"{name} mismatch between Eager and Lazy")
+
+        # 4. Provenance: History attribute should be updated
+        assert "history" in res_lazy.attrs
+        assert name in res_lazy.attrs["history"]
+        # Verify it doesn't drop other attributes
+        assert res_lazy.attrs.get("units") == "ug/m3"
+    else:
+        # Just verify history and attributes for eager if dask is missing
+        assert "history" in res_eager.attrs
+        assert name in res_eager.attrs["history"]
+        assert res_eager.attrs.get("units") == "ug/m3"
+
+
+def test_median_metrics_partial_reduction():
+    """Verify metrics work with partial dimension reduction and maintain laziness."""
+    obs_data = np.random.rand(10, 10, 10) + 1.0
+    mod_data = obs_data + 0.1
+    obs = xr.DataArray(obs_data, dims=["time", "x", "y"], name="obs")
+    mod = xr.DataArray(mod_data, dims=["time", "x", "y"], name="mod")
+
+    if HAS_DASK:
+        # Chunk time and x/y
+        obs_lazy = obs.chunk({"time": 5, "x": 5, "y": 5})
+        mod_lazy = mod.chunk({"time": 5, "x": 5, "y": 5})
+
+        # Reduce over x and y, leaving time
+        res = MdnO(obs_lazy, mod_lazy, axis=["x", "y"])
+
+        assert res.dims == ("time",)
+        assert res.shape == (10,)
+        assert hasattr(res.data, "chunks")
+        # Reduction dimensions (x, y) should now be single-chunked in the graph
+        # but the result dimension (time) should still be chunked
+        assert res.data.chunks[0] == (5, 5)
+
+        # Verify values
+        res_eager = MdnO(obs, mod, axis=["x", "y"])
+        np.testing.assert_allclose(res_eager, res.compute())
+    else:
+        res_eager = MdnO(obs, mod, axis=["x", "y"])
+        assert res_eager.dims == ("time",)
+
+
+def test_median_metrics_numpy_fallback():
+    """Verify fallback to NumPy works correctly for non-Xarray inputs."""
+    obs = np.array([1.0, 2.0, 3.0])
+    mod = np.array([1.1, 1.9, 3.2])
+
+    res = MdnO(obs, mod)
+    assert isinstance(res, (float, np.number))
+    np.testing.assert_allclose(res, np.median(mod - obs))
+
+
+# No np nop

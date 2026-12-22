@@ -1,9 +1,11 @@
+"""Tests for uncertainty."""
+
 import numpy as np
 import pytest
 import xarray as xr
 
 from monet_stats.error_metrics import MAE
-from monet_stats.uncertainty import block_bootstrap
+from monet_stats.uncertainty import block_bootstrap, paired_block_bootstrap, stack_for_block_bootstrap
 
 
 def test_bootstrap_xarray_lazy():
@@ -27,15 +29,6 @@ def test_bootstrap_numpy():
     res = block_bootstrap(obs, mod, metric_func=MAE, n_boot=100)
     assert "mean" in res
     assert res["lower"] < res["mean"] < res["upper"]
-
-
-if __name__ == "__main__":
-    test_bootstrap_numpy()
-    try:
-        test_bootstrap_xarray_lazy()
-    except pytest.skip.Exception:
-        pass
-    print("Uncertainty metrics tests passed!")
 
 
 def test_paired_bootstrap_interval_reuses_resamples():
@@ -205,6 +198,7 @@ def test_paired_bootstrap_identical_models_and_invalid_settings():
         paired_block_bootstrap(obs, obs, obs, confidence_level=1)
     with pytest.raises(ValueError, match="block_size"):
         paired_block_bootstrap(obs, obs, obs, block_size=9)
+
     with pytest.raises(ValueError, match="target"):
         paired_block_bootstrap(obs, obs, obs, direction="target")
 
@@ -222,3 +216,160 @@ def test_paired_bootstrap_builtin_metric_uses_common_finite_triplets():
     assert result.forecast_score.item() == pytest.approx(1.0)
     assert result.control_score.item() == pytest.approx(np.sqrt(0.5))
     assert result.difference.item() == pytest.approx(1.0 - np.sqrt(0.5))
+
+
+# Block stacking
+
+
+def _field(dims, values=None):
+    shape = tuple(len(n) for n in dims.values())
+    data = np.arange(np.prod(shape), dtype=float).reshape(shape) if values is None else values
+    return xr.DataArray(data, dims=tuple(dims), coords={name: list(vals) for name, vals in dims.items()})
+
+
+def test_time_is_the_outer_dimension():
+    """Time must vary slowest, so consecutive samples are temporally adjacent."""
+    field = _field({"node": ["a", "b", "c"], "time": [0, 1]})
+    stacked = stack_for_block_bootstrap(field)
+    assert stacked.dims == ("sample",)
+    assert stacked.sizes["sample"] == 6
+    # Time-major: the first two samples are (t0, a) and (t0, b).
+    assert field.sel(node="a", time=0).item() == stacked.values[0]
+    assert field.sel(node="b", time=0).item() == stacked.values[1]
+    assert field.sel(node="a", time=1).item() == stacked.values[3]
+
+
+def test_values_are_reordered_not_altered():
+    """Stacking changes order only; every value survives exactly once."""
+    field = _field({"x": [0, 1, 2], "time": [0, 1, 2, 3]})
+    stacked = stack_for_block_bootstrap(field)
+    np.testing.assert_array_equal(np.sort(stacked.values), np.sort(np.asarray(field.values).ravel()))
+
+
+def test_keep_preserves_the_named_dimension():
+    """A dimension being iterated by the caller is not a sample axis."""
+    field = _field({"model": ["a", "b"], "time": [0, 1], "node": ["p", "q"]})
+    stacked = stack_for_block_bootstrap(field, keep=("model",))
+    assert set(stacked.dims) == {"model", "sample"}
+    assert stacked.sizes["sample"] == 4
+    assert stacked.sizes["model"] == 2
+
+
+def test_single_dimension_becomes_the_sample_axis():
+    """A purely temporal array becomes ``sample``: that is what is resampled."""
+    field = xr.DataArray(np.arange(4.0), dims="time", coords={"time": np.arange(4)})
+    stacked = stack_for_block_bootstrap(field)
+    assert stacked.dims == ("sample",)
+    np.testing.assert_array_equal(stacked.values, field.values)
+
+
+def test_array_reduced_to_keep_is_unchanged():
+    """Nothing outside ``keep`` means nothing to stack."""
+    field = xr.DataArray(np.arange(3.0), dims="model", coords={"model": ["a", "b", "c"]})
+    stacked = stack_for_block_bootstrap(field, keep=("model",))
+    assert stacked.dims == ("model",)
+    np.testing.assert_array_equal(stacked.values, field.values)
+
+
+def test_two_fields_from_the_same_grid_align():
+    """Fields differing only in dimension ORDER must stack to the same layout.
+
+    Otherwise ``xr.align`` would pair a station from one field with a different
+    station of the other, corrupting the bootstrap without any error.
+    """
+    first = _field({"time": [0, 1, 2], "node": ["a", "b"]})
+    # Same logical values, stored in the opposite dimension order.
+    second = first.transpose("node", "time")
+    assert first.dims != second.dims
+    one = stack_for_block_bootstrap(first)
+    two = stack_for_block_bootstrap(second)
+    np.testing.assert_array_equal(one.values, two.values)
+
+
+def test_custom_sample_and_time_names():
+    """The axis names are configurable for non-CF inputs."""
+    field = _field({"lead": [0, 1], "station": ["a", "b"]})
+    stacked = stack_for_block_bootstrap(field, sample_dim="point", time_dim="lead")
+    assert stacked.dims == ("point",)
+    # lead is outermost, so the first two samples share lead=0.
+    assert field.sel(station="a", lead=0).item() == stacked.values[0]
+    assert field.sel(station="b", lead=0).item() == stacked.values[1]
+
+
+def test_documented_example_runs():
+    """The docstring example must actually execute."""
+    field = _field({"model": ["a", "b"], "time": [0, 1], "node": ["p", "q"]})
+    stacked = stack_for_block_bootstrap(field.sel(model="a"))
+    assert "sample" in stacked.dims
+
+
+# Bootstrap lazy
+
+da = pytest.importorskip("dask.array")
+
+
+def _lazy_triplet(n=240, nodes=6):
+    rng = np.random.default_rng(3)
+    obs = rng.normal(280.0, 5.0, (n, nodes))
+    forecast = obs + rng.normal(0.5, 0.5, (n, nodes))
+    control = obs + rng.normal(-0.2, 0.5, (n, nodes))
+    fields = []
+    for arr in (obs, forecast, control):
+        fields.append(
+            xr.DataArray(
+                da.from_array(arr, chunks=(60, nodes)),
+                dims=("time", "node"),
+                coords={"time": np.arange(n), "node": np.arange(nodes)},
+            )
+        )
+    return [stack_for_block_bootstrap(f) for f in fields]
+
+
+def test_call_does_not_compute():
+    """Building the result must not run the bootstrap."""
+    obs, forecast, control = _lazy_triplet()
+    result = paired_block_bootstrap(obs, forecast, control, metric="RMSE", dim="sample", n_boot=64, block_size=4)
+    for name in ("loss_difference", "loss_lower", "loss_upper", "significance_strength"):
+        assert hasattr(result[name].data, "dask"), f"{name} was eagerly computed"
+
+
+def test_lazy_matches_eager():
+    """Same seed, same answer, whether the inputs are Dask or NumPy."""
+    obs, forecast, control = _lazy_triplet()
+    lazy = paired_block_bootstrap(obs, forecast, control, metric="MAE", dim="sample", n_boot=128, block_size=4, seed=11)
+    eager = paired_block_bootstrap(
+        *(f.compute() for f in (obs, forecast, control)),
+        metric="MAE",
+        dim="sample",
+        n_boot=128,
+        block_size=4,
+        seed=11,
+    )
+    computed = lazy.compute()
+    for name in ("loss_difference", "loss_lower", "loss_upper", "significance_strength"):
+        np.testing.assert_allclose(
+            np.asarray(computed[name].values),
+            np.asarray(eager[name].values),
+            rtol=1e-10,
+            atol=1e-12,
+            err_msg=name,
+        )
+
+
+def test_target_mode_stays_lazy():
+    """The |bias| comparison mode used for bias-improvement cells is lazy too."""
+    obs, forecast, control = _lazy_triplet()
+    result = paired_block_bootstrap(
+        obs,
+        forecast,
+        control,
+        metric="MB",
+        dim="sample",
+        n_boot=64,
+        block_size=4,
+        direction="target",
+        target=0.0,
+    )
+    assert hasattr(result["loss_difference"].data, "dask")
+    computed = result.compute()
+    assert np.isfinite(float(computed["loss_difference"]))

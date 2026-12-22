@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, Optional, Union
 import numpy as np
 import xarray as xr
 
-from .utils_stats import _align_mixed_pair, _update_history, ensure_single_chunk, lazy_quantile
+from .utils_stats import _align_mixed_pair, _is_dask_backed, _update_history, ensure_single_chunk, lazy_quantile
 
 
 def stack_for_block_bootstrap(
@@ -229,6 +229,7 @@ def paired_block_bootstrap(
     with an add-one correction.
     It is useful for visual tiers, but is not a calibrated p-value.
 
+
     Returns an xarray.Dataset with raw metric differences, forecast/control
     scores, direction-adjusted loss differences and bounds, paired and valid
     resample counts, significance strength, availability status and reason.
@@ -254,13 +255,14 @@ def paired_block_bootstrap(
     n = obs.sizes[dim]
     if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)) or not 1 <= block_size <= n:
         raise ValueError("Require 1 <= block_size <= the number of samples.")
-    if not callable(metric) and metric not in ("MB", "MAE", "MSE", "RMSE"):
-        raise ValueError("metric must be MB, MAE, MSE, RMSE, or a callable.")
+    _RUST_BOOT_METRICS = ("MB", "MAE", "MSE", "RMSE", "R", "PEARSONR", "R2", "NSE", "KGE", "CCC", "NMB", "NME")
+    if not callable(metric) and str(metric).upper() not in _RUST_BOOT_METRICS:
+        raise ValueError("metric must be MB, MAE, MSE, RMSE (or R, R2, NSE, KGE, CCC, NMB, NME), or a callable.")
     if callable(metric) and n * n_boot > 10_000_000:
         raise ValueError("The requested custom-metric bootstrap exceeds 10 million sampled values per series.")
 
     rng = np.random.default_rng(seed)
-    starts = rng.integers(n - block_size + 1, size=(n_boot, n // block_size))
+    starts = rng.integers(n - block_size + 1, size=(n_boot, n // block_size), dtype=np.int64)
     alpha = (1 - confidence_level) / 2
     count = obs.notnull().sum(dim)
 
@@ -281,7 +283,81 @@ def paired_block_bootstrap(
             return np.nan, np.nan
         return tuple(np.quantile(finite, [alpha, 1 - alpha]))
 
-    if callable(metric):
+    from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+
+    native = not callable(metric) and has_rust_core() and rust_core.get_bootstrap_metric_code(str(metric)) is not None
+    metric_label = str(metric)
+    metric_name = metric_label.upper()
+    if not callable(metric):
+        metric_name = metric_name.replace("PEARSONR", "R")
+        if metric_name in {"MB", "MAE", "MSE", "RMSE"}:
+            metric = metric_name
+        elif not native:
+            from . import correlation_metrics, efficiency_metrics, relative_metrics
+
+            metric = {
+                "R": correlation_metrics.pearsonr,
+                "R2": correlation_metrics.R2,
+                "NSE": efficiency_metrics.NSE,
+                "KGE": correlation_metrics.KGE,
+                "CCC": correlation_metrics.CCC,
+                "NMB": relative_metrics.NMB,
+                "NME": relative_metrics.NME,
+            }[metric_name]
+    if native:
+        m_code = int(rust_core.get_bootstrap_metric_code(str(metric)))
+        is_d = _is_dask_backed(obs) or _is_dask_backed(forecast) or _is_dask_backed(control)
+        tgt_opt = float(target) if direction == "target" else None
+
+        def _pbb_rust(ob, fb, cb, target_value=tgt_opt):
+            n_t = ob.shape[-1]
+            o_s = ob.shape[:-1]
+            no = int(np.prod(o_s, dtype=int)) if o_s else 1
+            res9 = rust_core.paired_block_bootstrap_f64(
+                np.ascontiguousarray(ob, dtype=np.float64).reshape(no, n_t),
+                np.ascontiguousarray(fb, dtype=np.float64).reshape(no, n_t),
+                np.ascontiguousarray(cb, dtype=np.float64).reshape(no, n_t),
+                m_code,
+                int(n_boot),
+                int(block_size),
+                float(confidence_level),
+                starts,
+                int(min_pairs),
+                allow_rayon_in_task(is_d),
+                target_value,
+            )
+            return tuple(res9[:, k].reshape(o_s) if o_s else np.asarray(res9[0, k]) for k in range(9))
+
+        (
+            original,
+            forecast_score,
+            control_score,
+            lower,
+            upper,
+            significance_strength,
+            resample_count,
+            count_r,
+            target_orig,
+        ) = xr.apply_ufunc(
+            _pbb_rust,
+            *(ensure_single_chunk(field, dim) for field in (obs, forecast, control)),
+            input_core_dims=[[dim]] * 3,
+            output_core_dims=[[]] * 9,
+            dask="parallelized",
+            output_dtypes=[float] * 9,
+        )
+        count = count_r.astype(int)
+        if direction == "target":
+            loss_interval = (target_orig, lower, upper)
+            _, _, _, lower, upper, _, _, _, _ = xr.apply_ufunc(
+                lambda o, f, c: _pbb_rust(o, f, c, None),
+                *(ensure_single_chunk(field, dim) for field in (obs, forecast, control)),
+                input_core_dims=[[dim]] * 3,
+                output_core_dims=[[]] * 9,
+                dask="parallelized",
+                output_dtypes=[float] * 9,
+            )
+    elif callable(metric):
 
         def interval(o, f, c):
             def delta(indices):
@@ -338,7 +414,7 @@ def paired_block_bootstrap(
             for begin in range(0, n_boot, 64):
                 indices = starts[begin : begin + 64]
                 denominator = n_valid[indices].sum(axis=-1)
-                denominator = np.where(denominator > 0, denominator, np.nan)
+                denominator = np.where(denominator >= min_pairs, denominator, np.nan)
                 first = finish(f[indices].sum(axis=-1) / denominator)
                 second = finish(c[indices].sum(axis=-1) / denominator)
                 differences[begin : begin + len(indices)] = first - second
@@ -360,7 +436,9 @@ def paired_block_bootstrap(
     sign = -1 if direction == "higher" else 1
     loss_difference = sign * original
     loss_lower, loss_upper = sign * lower, sign * upper
-    if direction == "target":
+    if direction == "target" and native:
+        loss_difference, loss_lower, loss_upper = loss_interval
+    elif direction == "target":
 
         def target_interval(o, f, c):
             def score(observations, values):
@@ -446,7 +524,7 @@ def paired_block_bootstrap(
     )
     result.attrs.update(
         method="paired_block_bootstrap",
-        metric=str(metric),
+        metric=metric_label,
         model_order=("forecast", "control"),
         direction=direction,
         target=target,

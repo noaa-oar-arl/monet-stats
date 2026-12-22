@@ -36,6 +36,19 @@ def haversine_distance(
     """
 
     def _haversine_numpy(l1, ln1, l2, ln2, r):
+        from ._engine.runtime import has_rust_core, rust_core
+
+        if has_rust_core():
+            b1, b2, b3, b4 = np.broadcast_arrays(l1, ln1, l2, ln2)
+            shp = b1.shape
+            res = rust_core.haversine_f64(
+                np.ascontiguousarray(b1, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b2, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b3, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b4, dtype=np.float64).reshape(-1),
+                float(r),
+            )
+            return res.reshape(shp) if shp else float(res[0])
         p1, lm1 = np.radians(l1), np.radians(ln1)
         p2, lm2 = np.radians(l2), np.radians(ln2)
         dp = p2 - p1
@@ -109,6 +122,18 @@ def bearing(
     """
 
     def _bearing_numpy(l1, ln1, l2, ln2):
+        from ._engine.runtime import has_rust_core, rust_core
+
+        if has_rust_core():
+            b1, b2, b3, b4 = np.broadcast_arrays(l1, ln1, l2, ln2)
+            shp = b1.shape
+            res = rust_core.bearing_f64(
+                np.ascontiguousarray(b1, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b2, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b3, dtype=np.float64).reshape(-1),
+                np.ascontiguousarray(b4, dtype=np.float64).reshape(-1),
+            )
+            return res.reshape(shp) if shp else float(res[0])
         p1, lm1 = np.radians(l1), np.radians(ln1)
         p2, lm2 = np.radians(l2), np.radians(ln2)
         dlm = lm2 - lm1
@@ -253,8 +278,96 @@ def find_storm_centers(
                 extrema &= arr >= thresh
         return extrema
 
+    from ._engine.runtime import allow_rayon_in_task, has_rust_core, rust_core
+    from .utils_stats import _is_dask_backed
+
+    # SciPy's separable filters are faster when a complete plane fits in a
+    # modest task. Keep the tiled halo path for larger Dask planes.
+    plane_bytes = data.sizes.get(lat_dim, 0) * data.sizes.get(lon_dim, 0) * data.dtype.itemsize
+    use_rust = has_rust_core()
+    if use_rust and _is_dask_backed(data) and plane_bytes > 32 * 1024**2:
+        noncore = [d for d in data.dims if d not in (lat_dim, lon_dim)]
+        d_t = data.transpose(*noncore, lat_dim, lon_dim)
+        n_non = len(noncore)
+        pad = window_size // 2
+        is_min = method == "min"
+        thr_opt = None if threshold is None else float(threshold)
+        if (
+            _is_dask_backed(d_t)
+            and pad > 0
+            and min(d_t.chunksizes[lat_dim]) >= pad
+            and min(d_t.chunksizes[lon_dim]) >= pad
+        ):
+            import dask.array as da
+
+            y_ax, x_ax = n_non, n_non + 1
+            ov = da.overlap.overlap(
+                d_t.astype(np.float64).data,
+                depth={ax: (pad if ax in (y_ax, x_ax) else 0) for ax in range(d_t.ndim)},
+                boundary={ax: ("reflect" if ax in (y_ax, x_ax) else 0) for ax in range(d_t.ndim)},
+            )
+
+            def _sc_blk(blk):
+                nb_s = blk.shape[:n_non]
+                no = int(np.prod(nb_s, dtype=int)) if n_non else 1
+                res_b = rust_core.storm_centers_f64(
+                    np.ascontiguousarray(blk, dtype=np.float64).reshape(no, blk.shape[y_ax], blk.shape[x_ax]),
+                    int(window_size),
+                    is_min,
+                    pad,
+                    pad,
+                    allow_rayon_in_task(True),
+                    thr_opt,
+                )
+                return res_b.reshape(*nb_s, blk.shape[y_ax] - 2 * pad, blk.shape[x_ax] - 2 * pad)
+
+            out_chunks = tuple(d_t.chunksizes[d] for d in d_t.dims)
+            res_da = ov.map_blocks(_sc_blk, dtype=bool, chunks=out_chunks)
+            res = xr.DataArray(res_da, dims=d_t.dims, coords=d_t.coords, attrs=data.attrs).transpose(*data.dims)
+            return _update_history(res, f"find_storm_centers ({method})")
     # Ensure spatial dimensions are together for the filter
     data = ensure_single_chunk(data, [lat_dim, lon_dim])
+
+    if (
+        use_rust
+        and isinstance(data.data, np.ndarray)
+        and window_size >= 31
+        and data.dtype.kind == "f"
+        and data.dtype.itemsize <= 8
+        and (threshold is None or np.isfinite(threshold))
+    ):
+
+        def _whole_plane_centers(block):
+            # Keep SciPy's established behavior for NaNs in the whole-plane path.
+            if np.isnan(block).any():
+                result = np.empty(block.shape, dtype=bool)
+                for index in np.ndindex(block.shape[:-2]):
+                    result[index] = _find_centers_np(block[index], method, window_size, threshold)
+                return result
+            ny, nx = block.shape[-2:]
+            if ny == 0 or nx == 0:
+                return np.zeros(block.shape, dtype=bool)
+            batch = np.ascontiguousarray(block, dtype=np.float64).reshape(-1, ny, nx)
+            return rust_core.storm_centers_f64(
+                batch,
+                window_size,
+                method == "min",
+                0,
+                0,
+                True,
+                threshold,
+            ).reshape(block.shape)
+
+        result = xr.apply_ufunc(
+            _whole_plane_centers,
+            data,
+            input_core_dims=[[lat_dim, lon_dim]],
+            output_core_dims=[[lat_dim, lon_dim]],
+            dask="parallelized",
+            output_dtypes=[bool],
+            keep_attrs=True,
+        )
+        return _update_history(result, f"find_storm_centers ({method})")
 
     # vectorize=True: the filter must run per 2D (lat, lon) slice. Without
     # it, scipy filters along every block axis, so results would depend on
@@ -282,80 +395,38 @@ def find_storm_center(
     dim: Optional[Union[str, list]] = None,
 ) -> xr.Dataset:
     """
-    Find the storm center coordinates (lat, lon) from a field (e.g., MSLP or wind speed).
-
-    Parameters
-    ----------
-    data : xarray.DataArray
-        2D or multi-dimensional field.
-    lat_dim : str, optional
-        Name of the latitude dimension. Default is 'lat'.
-    lon_dim : str, optional
-        Name of the longitude dimension. Default is 'lon'.
-    method : str, optional
-        'min' to find the minimum (e.g., pressure) or 'max' to find the maximum (e.g., wind).
-        Default is 'min'.
-    dim : str or list, optional
-        Dimension(s) along which to find the center (e.g., 'time').
-        If None, finds the global center.
-
-    Returns
-    -------
-    xarray.Dataset
-        Dataset containing 'lat' and 'lon' coordinates of the storm center.
+    Find the storm center coordinates (lat, lon) lazily without mid-graph Dask `.compute()`.
     """
-    # idxmin/idxmax over the stacked pixel dimension is a tree reduction in
-    # xarray/dask: no single-chunk forcing of the spatial dimensions needed.
-
-    if method == "min":
-        # To find (lat, lon) pair, stack the spatial dimensions
-        stacked = data.stack(pixel=[lat_dim, lon_dim])
-        idx = stacked.idxmin(dim="pixel")
-        if hasattr(idx.data, "chunks"):
-            import dask.array as da_dask
-
-            idx_val = da_dask.compute(idx.data)[0]
-            # When multiple centers are found (e.g. over time), we must preserve dimensions
-            if idx.ndim > 0:
-                # Re-create a DataArray with the same dimensions as idx
-                idx = xr.DataArray(idx_val, coords=idx.coords, dims=idx.dims, name="pixel")
-            else:
-                # For scalar idx (ndim=0), dask returns an array containing the multi-index value.
-                # If it's a 1D array of size 2 (for lat/lon), we want the whole thing as a tuple.
-                if isinstance(idx_val, np.ndarray) and idx_val.size > 1:
-                    idx = tuple(idx_val)
-                elif isinstance(idx_val, np.ndarray) and idx_val.size == 1:
-                    idx = idx_val.item()
-                else:
-                    idx = idx_val
-
-        res_lat = stacked.coords[lat_dim].sel(pixel=idx).drop_vars("pixel")
-        res_lon = stacked.coords[lon_dim].sel(pixel=idx).drop_vars("pixel")
-
-    elif method == "max":
-        stacked = data.stack(pixel=[lat_dim, lon_dim])
-        idx = stacked.idxmax(dim="pixel")
-        if hasattr(idx.data, "chunks"):
-            import dask.array as da_dask
-
-            idx_val = da_dask.compute(idx.data)[0]
-            if idx.ndim > 0:
-                idx = xr.DataArray(idx_val, coords=idx.coords, dims=idx.dims, name="pixel")
-            else:
-                if isinstance(idx_val, np.ndarray) and idx_val.size > 1:
-                    idx = tuple(idx_val)
-                elif isinstance(idx_val, np.ndarray) and idx_val.size == 1:
-                    idx = idx_val.item()
-                else:
-                    idx = idx_val
-
-        res_lat = stacked.coords[lat_dim].sel(pixel=idx).drop_vars("pixel")
-        res_lon = stacked.coords[lon_dim].sel(pixel=idx).drop_vars("pixel")
-    else:
+    if method not in ("min", "max"):
         raise ValueError("method must be 'min' or 'max'")
 
-    res = xr.Dataset({"lat": res_lat, "lon": res_lon})
-    return _update_history(res, f"find_storm_center ({method})")
+    nx = data.sizes[lon_dim]
+    reduce_dims = [lat_dim, lon_dim]
+    if not nx or not data.sizes[lat_dim]:
+        empty = xr.full_like(data.sum(reduce_dims), np.nan, dtype=float)
+        return _update_history(xr.Dataset({"lat": empty, "lon": empty}), f"find_storm_center ({method})")
+
+    pixel_dim = "__monet_pixel"
+    while pixel_dim in data.coords or pixel_dim in data.dims:
+        pixel_dim += "_"
+    pixels = data.stack({pixel_dim: reduce_dims}, create_index=False)
+    extreme = pixels.min(pixel_dim, skipna=True) if method == "min" else pixels.max(pixel_dim, skipna=True)
+    # Equality gives the first actual match even when the extremum is infinite.
+    index = (pixels == extreme).argmax(pixel_dim)
+    lat_vals = np.asarray(data.coords[lat_dim].values) if lat_dim in data.coords else np.arange(data.sizes[lat_dim])
+    lon_vals = np.asarray(data.coords[lon_dim].values) if lon_dim in data.coords else np.arange(nx)
+
+    def _center_coords(flat_idx, value):
+        iy, ix = np.divmod(flat_idx, nx)
+        lat = lat_vals[iy] if lat_vals.ndim == 1 else lat_vals[iy, ix]
+        lon = lon_vals[ix] if lon_vals.ndim == 1 else lon_vals[iy, ix]
+        valid = ~np.isnan(value)
+        return np.where(valid, lat, np.nan), np.where(valid, lon, np.nan)
+
+    res_lat, res_lon = xr.apply_ufunc(
+        _center_coords, index, extreme, output_core_dims=[[], []], dask="parallelized", output_dtypes=[float, float]
+    )
+    return _update_history(xr.Dataset({"lat": res_lat, "lon": res_lon}), f"find_storm_center ({method})")
 
 
 def translation_speed(
